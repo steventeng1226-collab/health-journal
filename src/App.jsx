@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.92"; // v4.92: 睡眠截圖缺欄位自動補問一次（針對缺漏項重新詢問AI並合併結果）
+const VERSION = "v4.94"; // v4.94: 消除全App硬編碼舊檢驗值（eGFR68→實際106.5等），改為{{指標}}佔位符自動帶入最新抽血值
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -49,6 +49,34 @@ const cleanRows = (raw, requireDate=true) => {
     r && typeof r === "object" && !Array.isArray(r) &&
     (!requireDate || (r.date && String(r.date).trim()))
   );
+};
+
+// ★ v4.94 檢驗值佔位符：文章/藥物/診斷等靜態文案中寫 {{hba1c}}、{{egfr}} 等，
+//          渲染時自動換成「最新一次抽血」的實際值，避免硬編碼數值隨時間過時。
+//          無資料時顯示「—」；latestLab 由各元件傳入。
+const labVal = (lab, k) => {
+  const v = lab && lab[k];
+  if(v===null||v===undefined||v==="")return "—";
+  if(k==="bp")return String(v);           // 血壓為字串「120/80」，不走數值格式化
+  try{ return fmtLabVal(k, v); }catch(e){ return String(v); }
+};
+// 由 bpHistory 取最近一筆血壓，組成 {{bp}} 可用的字串
+const latestBpText = (bpHistory) => {
+  const b=[...(bpHistory||[])]
+    .filter(r=>r&&r.systolic&&r.diastolic)
+    .sort((x,y)=>String(y.date).localeCompare(String(x.date)))[0];
+  return b?`${b.systolic}/${b.diastolic}`:"";
+};
+// 把最新抽血 + 最新血壓合成一份「渲染用資料」，供 fillLabVars 取用
+const labCtxOf = (latestLab, bpHistory) => ({...(latestLab||{}), bp: latestBpText(bpHistory)});
+const fillLabVars = (text, lab) => {
+  if(text==null)return text;
+  return String(text).replace(/\{\{(\w+)\}\}/g, (m,k)=>{
+    const v = lab && lab[k];
+    if(v===null||v===undefined||v==="")return "—";
+    if(k==="bp")return String(v);
+    try{ return fmtLabVal(k, v); }catch(e){ return String(v); }
+  });
 };
 
 // ★ v4.86 localStorage 安全存取層
@@ -657,6 +685,48 @@ const KNOWLEDGE_ITEMS=[
   {key:"urine_urobilinogen",group:"🔍 尿液分析",title:"尿膽素原",icon:"🟡",color:C.green,fullName:"Urine Urobilinogen",desc:"膽紅素在腸道被細菌分解的產物，部分被吸收後從腎臟排出，少量屬正常。",range:"陰性至微量（－ 到 +）= 正常",high:"溶血性貧血、肝炎（肝臟無法處理回收的尿膽素原）。",low:"完全陰性可能代表膽道完全阻塞。",tips:["輕度陽性通常無意義","顯著升高需配合肝功能評估"],related:"與總膽紅素、ALT相關"},
   {key:"urine_blood",group:"🔍 尿液分析",title:"尿潛血",icon:"🩸",color:C.green,fullName:"Urine Blood",desc:"偵測尿液中是否有紅血球（血尿），可見於泌尿道任何部位的出血或損傷。",range:"陰性（－）= 正常",high:"泌尿道感染、腎結石、腎臟炎、泌尿道腫瘤、激烈運動後。",low:"無意義。",tips:["肉眼血尿需立即就醫","尿潛血陽性需追蹤顯微鏡檢查","女性月經期可能假陽性"],related:"與尿液白血球、腎功能、泌尿道超音波相關"},
   {key:"urine_leukocyte",group:"🔍 尿液分析",title:"尿白血球",icon:"🦠",color:C.green,fullName:"Urine Leukocyte",desc:"尿液中有白血球（膿尿），是泌尿道感染最重要的指標。",range:"陰性（－）= 正常",high:"泌尿道感染（UTI）是最常見原因，也見於間質性腎炎、腎結核。",low:"無意義。",tips:["合併亞硝酸鹽陽性強烈提示UTI","多喝水是最好的預防方法","T2D患者UTI風險較高"],related:"與亞硝酸鹽、尿液細菌培養相關"},
+  // ⚡ 神經檢查（v4.93 新增；noLab=非抽血項目，詳情頁改顯示 myResult）
+  {key:"ncs",group:"⚡ 神經檢查",title:"神經傳導檢查 NCS",icon:"⚡",color:C.purple,
+   fullName:"Nerve Conduction Study",noLab:true,
+   desc:"用微量電流刺激神經，量測訊號傳遞的速度與強度，評估周邊神經是否受損。主要看三個數字：潛時（訊號多久抵達）、波幅（訊號多強）、傳導速度（跑多快）。另加測F波（近端神經根）與H反射。",
+   range:"上肢一般參考｜正中運動：潛時<4.2ms、波幅>4mV、速度>50m/s　尺神經運動：潛時<3.5ms、波幅>6mV、速度>50m/s　感覺速度>50m/s　F波<31ms（各實驗室標準略有不同）",
+   high:"傳導速度偏慢＝髓鞘（神經的絕緣外層）受損。常見於壓迫性病變（腕隧道、肘隧道）、脫髓鞘疾病。",
+   low:"波幅偏低＝軸突（神經纖維本體）數量減少或傳導效率下降。常見於糖尿病神經病變、維生素B12缺乏、長期壓迫。",
+   tips:[
+     "波幅低但速度正常＝軸突型；速度慢＝髓鞘型，兩者成因與預後不同",
+     "兩側差異超過50%才算明確異常，20-30%的側差常屬正常變異",
+     "糖尿病神經病變多從下肢長神經開始，只做上肢無法排除",
+     "正中神經-FCR的H反射在正常人也常引不出來，雙側皆無的意義有限",
+     "B12缺乏也會造成神經病變，EX NEO的B12 1500μg正是針對這點"
+   ],
+   related:"與HbA1c、空腹血糖、維生素B12相關；糖尿病前期是周邊神經病變的風險因子",
+   myResult:{
+     date:"2026-10-30",hospital:"國泰醫院",
+     overall:"傳導速度全部正常、F波正常，無明顯髓鞘病變跡象。主要發現：尺神經運動波幅偏低（右3.9／左4.9 mV，參考>6），但傳導速度正常甚至偏快（64 m/s）。",
+     rows:[
+       {n:"正中運動 遠端潛時",r:"3.1",l:"2.9",ref:"<4.2 ms",st:"ok"},
+       {n:"正中運動 波幅",r:"8.8",l:"8.2",ref:">4 mV",st:"ok"},
+       {n:"正中 前臂速度",r:"58.4",l:"58.0",ref:">50 m/s",st:"ok"},
+       {n:"尺神經運動 遠端潛時",r:"3.1",l:"3.0",ref:"<3.5 ms",st:"ok"},
+       {n:"尺神經運動 波幅",r:"3.9",l:"4.9",ref:">6 mV",st:"warn"},
+       {n:"尺神經 肘下速度",r:"64.4",l:"64.0",ref:">50 m/s",st:"ok"},
+       {n:"F波 潛時",r:"26.5~26.8",l:"26.7~26.8",ref:"<31 ms",st:"ok"},
+       {n:"正中感覺(掌) 波幅",r:"23.0",l:"37.3",ref:"側差<50%",st:"warn"},
+       {n:"正中感覺(掌) 速度",r:"53.3",l:"51.9",ref:">50 m/s",st:"ok"},
+       {n:"尺感覺(小指) 波幅",r:"17.7",l:"24.9",ref:">10 µV",st:"ok"},
+       {n:"尺感覺(小指) 速度",r:"61.1",l:"57.9",ref:">50 m/s",st:"ok"},
+       {n:"H反射 正中-FCR",r:"NR",l:"NR",ref:"見下方說明",st:"note"},
+     ],
+     notes:[
+       "傳導速度全部正常 → 沒有明顯的髓鞘病變",
+       "尺神經運動波幅偏低、但速度正常甚至偏快 → 不像典型肘隧道症候群（那會在跨肘段出現速度下降），較像軸突型或技術性因素，是最值得請醫師說明的一項",
+       "正中神經運動與感覺皆正常 → 不像腕隧道症候群",
+       "右側正中感覺波幅為左側62%，有側差但未達50%門檻",
+       "F波26~27ms正常 → 神經根近端傳導無礙",
+       "H反射雙側未引出：正中-FCR在正常人本就不一定引得出，年紀越大越難，雙側皆無的意義遠小於單側；臨床價值最高的脛神經H反射本次未做",
+     ],
+     missing:"本次只做上肢（左右正中、左右尺神經）。缺下肢神經（腓、脛、腓腸）、缺針極肌電圖、缺實驗室自訂參考值、缺醫師結論。糖尿病神經病變多從下肢長神經開始，因此這份正常的上肢報告不能用來排除糖尿病周邊神經病變。",
+   }},
 ];
 
 // ── 內建健康知識文章 ──────────────────────────────────
@@ -684,7 +754,7 @@ const BUILTIN_ARTICLES = [
 觀察趨勢比單次數值更重要。
 
 **你的目標**
-HbA1c 從5.97% → 5.6% 以下，代表已脫離糖尿病前期範圍。`,
+HbA1c 從 {{hba1c}}% → 5.6% 以下，代表已脫離糖尿病前期範圍。`,
   },
   {
     id:"builtin_2", tag:"血糖", icon:"🔬", builtin:true,
@@ -701,7 +771,7 @@ HbA1c 從5.97% → 5.6% 以下，代表已脫離糖尿病前期範圍。`,
 - 腰圍偏大（男 > 90cm）
 - 脂肪肝
 
-你目前符合：HbA1c 5.97%、HDL偏低、脂肪肝，需要積極介入。
+你目前符合：HbA1c {{hba1c}}%、HDL {{hdl}}偏低、脂肪肝，需要積極介入。
 
 **改善方法**
 - 減少精緻碳水（最有效）
@@ -718,7 +788,7 @@ HbA1c 從5.97% → 5.6% 以下，代表已脫離糖尿病前期範圍。`,
 肝臟細胞內脂肪堆積超過5%就是脂肪肝。主要原因是代謝問題，與飲酒無關的稱為非酒精性脂肪肝（NAFLD）。
 
 **你目前的狀況**
-Grade 1（輕度）：肝回音增強，ALT 50.6（輕度偏高）。門靜脈正常，無肝硬化徵象，預後良好。
+Grade II（2025/03 由 G1 惡化）：肝回音增強，ALT {{alt}}。門靜脈正常，無肝硬化徵象。
 
 **改善關鍵：體重**
 研究顯示體重減少5%，脂肪肝可顯著改善；減少7–10%，大部分可完全逆轉。
@@ -739,7 +809,7 @@ ALT、GGT、腹部超音波（每6個月）`,
     content:`HDL（好膽固醇）偏低是心血管疾病的獨立危險因子。
 
 **你的狀況**
-HDL 30.94 mg/dL（正常男性 > 40），明顯偏低。
+HDL {{hdl}} mg/dL（正常男性 > 40）。
 
 **為什麼HDL重要？**
 HDL負責把血管壁多餘的膽固醇運回肝臟代謝，數值越高，心血管保護力越強。HDL < 40 mg/dL 是代謝症候群的診斷標準之一。
@@ -832,7 +902,7 @@ HDL > 40 mg/dL（理想 > 60）`,
   {
     id:"builtin_7", tag:"腎臟", icon:"🫘", builtin:true,
     title:"腎臟保護的日常習慣",
-    content:`你的 eGFR 68.66（G2期，輕度下降），需要主動保護腎臟。
+    content:`你的 eGFR {{egfr}}（分期見下方對照），平時就要主動保護腎臟。
 
 **為什麼腎臟重要？**
 腎臟一旦受損很難恢復，保護腎臟比治療更重要。糖尿病前期患者是慢性腎臟病的高風險族群。
@@ -859,7 +929,7 @@ NSAID類（布洛芬、阿斯匹靈大劑量）會傷腎，非必要不用。
 不需要過度限制，但避免高蛋白飲食（每日蛋白質 0.8g/kg體重）。
 
 **你的追蹤計畫**
-eGFR 68 → 目標維持在 60 以上
+eGFR {{egfr}} → 目標維持在 60 以上
 UPCR 每6個月追蹤（早期腎病變指標）`,
   },
   {
@@ -922,7 +992,7 @@ T2D患者失智症風險是一般人的2倍。
 **睡眠不足對你的直接影響**
 
 🩸 血糖控制變差
-睡眠不足會直接降低胰島素敏感性。研究顯示每少睡1小時，隔天血糖峰值上升15-20%。你的HbA1c 5.8%正在臨界點，睡眠品質是能不能從5.8%降回正常的關鍵因素之一。
+睡眠不足會直接降低胰島素敏感性。研究顯示每少睡1小時，隔天血糖峰值上升15-20%。你的HbA1c {{hba1c}}%正在臨界點，睡眠品質是能不能降回正常的關鍵因素之一。
 
 ❤️ 血壓難以達標
 深層睡眠期間血壓自然下降（夜間降壓），睡眠不足讓舒脈康的效果打折。你的血壓130/90，目標要降到125/80，充足睡眠是藥物以外最重要的輔助。
@@ -971,13 +1041,13 @@ T2D患者失智症風險是一般人的2倍。
 **與你直接相關的因素**
 
 🩸 血管健康是核心
-勃起功能需要充足的血流，血管內皮健康直接決定效果。你的狀況：血壓130/90＋HDL偏低30.94＋脂肪肝，三者都會影響血管內皮功能。好消息是你正在積極改善這些指標。
+勃起功能需要充足的血流，血管內皮健康直接決定效果。你的狀況：血壓 {{bp}}＋HDL {{hdl}}＋脂肪肝，三者都會影響血管內皮功能。好消息是你正在積極改善這些指標。
 
 📊 你的指標與性功能關聯
-- HDL 30.94偏低→血管內皮保護不足→改善HDL=改善血流
+- HDL {{hdl}}偏低→血管內皮保護不足→改善HDL=改善血流
 - 血壓130/90→長期高血壓損害微血管→需控制達標
 - 血糖前期→高血糖損害神經和血管→控制HbA1c<5.7%很重要
-- eGFR 68→腎臟與荷爾蒙調節相關→保護腎功能
+- eGFR {{egfr}}→腎臟與荷爾蒙調節相關→保護腎功能
 
 💊 你目前用藥的注意事項
 舒脈康（Amlodipine成分）：鈣離子阻斷劑對血管舒張有正面影響，本身不影響性功能。
@@ -1022,7 +1092,7 @@ const MEDICINE_ITEMS = [
    benefits:["提升HDL好膽固醇","降低三酸甘油酯（對你最有幫助）","減少心血管發炎","改善大腦認知功能","可能改善脂肪肝"],
    dosage:"EPA+DHA每日1000–3000mg，建議隨餐服用",
    caution:"服用血液稀釋劑（如阿斯匹靈）需告知醫師",
-   personal:"⭐ 強烈推薦：你的HDL 30.94偏低、TG偏高，魚油是最有效的天然補充品"},
+   personal:"⭐ 強烈推薦：你的HDL {{hdl}}偏低、TG {{tg}}，魚油是最有效的天然補充品"},
   {id:"m2",type:"supplement",icon:"☀️",name:"維生素D3",
    desc:"調節鈣磷代謝、免疫功能和胰島素敏感性，台灣和越南室內工作者普遍缺乏。",
    benefits:["改善胰島素阻抗（對糖尿病前期有益）","強化骨骼","提升免疫力","改善情緒和睡眠"],
@@ -1061,7 +1131,7 @@ const MEDICINE_ITEMS = [
    personal:"⭐ 推薦：糖尿病前期神經保護的基本補充"},
   {id:"m11",type:"supplement",icon:"🫒",name:"橄欖油 Extra Virgin",taking:true,
    desc:"特級初榨橄欖油富含單元不飽和脂肪酸和多酚類抗氧化物，是地中海飲食的核心，對心血管和肝臟健康有大量研究支持。",
-   benefits:["提升HDL好膽固醇（對你的HDL 30.94最直接有益）","降低發炎指數","改善脂肪肝（研究顯示可降低肝脂肪含量）","改善胰島素敏感性","保護心血管和大腦"],
+   benefits:["提升HDL好膽固醇（對你的HDL {{hdl}}最直接有益）","降低發炎指數","改善脂肪肝（研究顯示可降低肝脂肪含量）","改善胰島素敏感性","保護心血管和大腦"],
    dosage:"每日15–30ml（1–2湯匙），可直接飲用或拌入食物，避免高溫烹調破壞多酚",
    caution:"熱量高（1湯匙約120大卡），控制總量避免體重增加；選擇深色瓶裝、酸度<0.8%的特級初榨",
    personal:"✅ 服用中：你每天早餐喝。對HDL偏低+脂肪肝Grade 1是極佳選擇，建議持續"},
@@ -1089,19 +1159,19 @@ const MEDICINE_ITEMS = [
    benefits:["Amlodipine放鬆血管平滑肌、降低血壓","Olmesartan阻斷血管收縮、同時保護腎臟","ARB類對糖尿病前期患者有腎臟保護作用","複方藥減少服藥顆數、提高順從性"],
    dosage:"每日1錠，固定時間服用（晚上），不受進食影響",
    caution:"可能腳踝水腫（Amlodipine常見副作用）；起身時注意姿勢性低血壓；定期追蹤腎功能和血鉀；避免高鉀飲食過量",
-   personal:"✅ 服用中（2天1次·晚上）：你的血壓130/90，ARB成分同時保護你的腎臟（eGFR 68.66 G2），是適合的選擇。在家定期量血壓記錄到App追蹤效果",taking:true},
+   personal:"✅ 服用中（2天1次·晚上）：ARB成分同時保護你的腎臟（eGFR {{egfr}}），是適合的選擇。在家定期量血壓記錄到App追蹤效果",taking:true},
   {id:"m13",type:"medicine",icon:"💊",name:"平脂 Zulitor 4mg",taking:true,
    desc:"Pitavastatin（匹伐他汀），Statin類降血脂藥，降低LDL壞膽固醇，心血管保護。相比其他Statin對血糖影響較小。",
    benefits:["降低LDL壞膽固醇","穩定動脈粥狀斑塊","減少心血管事件風險","Pitavastatin對血糖影響在Statin中最小（對糖尿病前期友善）","可能輕微提升HDL"],
    dosage:"每日1錠4mg，睡前或晚上固定時間服用",
-   caution:"可能肌肉痠痛（出現需告知醫師、檢查CK）；定期追蹤肝功能（你的ALT 50.6偏高需注意）；避免大量葡萄柚汁",
-   personal:"✅ 服用中（每天·晚上）：注意你的ALT 50.6/GGT 66偏高，Statin需定期追蹤肝功能，建議每3-6個月驗ALT。Pitavastatin對血糖影響小，適合糖尿病前期的你",taking:true},
+   caution:"可能肌肉痠痛（出現需告知醫師、檢查CK）；定期追蹤肝功能（你的ALT {{alt}}）；避免大量葡萄柚汁",
+   personal:"✅ 服用中（每天·晚上）：注意你的ALT {{alt}}／GGT {{ggt}}，Statin需定期追蹤肝功能，建議每3-6個月驗ALT。Pitavastatin對血糖影響小，適合糖尿病前期的你",taking:true},
   {id:"m14",type:"medicine",icon:"💊",name:"保栓通 Plavix 75mg",taking:true,
    desc:"Clopidogrel（氯吡格雷），抗血小板藥物，預防血栓形成，常用於心血管疾病預防或支架置放後。",
    benefits:["抑制血小板凝集、預防血栓","降低心肌梗塞和中風風險","支架置放後預防再阻塞的標準用藥"],
    dosage:"每日1錠75mg，晚上固定時間服用，不受進食影響",
-   caution:"出血風險增加：刷牙流血、瘀青變多需注意；手術或拔牙前需告知醫師（通常需停藥5-7天）；避免與其他抗凝血藥/高劑量魚油/銀杏併用；你的血小板126偏低，更需注意出血徵兆",
-   personal:"✅ 服用中（每天·晚上）：⚠️ 重要提醒：你的血小板126偏低+服用抗血小板藥，出血風險較高。若有不明瘀青、牙齦出血不止、黑便，立即就醫。補充魚油前先諮詢醫師",taking:true},
+   caution:"出血風險增加：刷牙流血、瘀青變多需注意；手術或拔牙前需告知醫師（通常需停藥5-7天）；避免與其他抗凝血藥/高劑量魚油/銀杏併用；你的血小板 {{platelet}}（偏低），更需注意出血徵兆",
+   personal:"✅ 服用中（每天·晚上）：⚠️ 重要提醒：你的血小板 {{platelet}}（偏低）+服用抗血小板藥，出血風險較高。若有不明瘀青、牙齦出血不止、黑便，立即就醫。補充魚油前先諮詢醫師",taking:true},
   {id:"m8",type:"medicine",icon:"💊",name:"Metformin 二甲雙胍",
    desc:"T2D第一線用藥，也常用於糖尿病前期的預防介入，除降血糖外有多種代謝好處。",
    benefits:["降低肝糖生成","改善胰島素敏感性","輕微減重效果","可能改善脂肪肝","降低心血管風險"],
@@ -1709,14 +1779,14 @@ REM（分鐘）：
                 };
 
 // ★ v4.79 由JSX內IIFE抽出為獨立元件（IIFE內的hooks會導致React #310 hooks數量不一致）
-const KBGroupSection=React.memo(()=>{
+const KBGroupSection=React.memo(({labCtx})=>{
           const [showDx,setShowDx]=React.useState(false);
           const DX=[
             {n:"①",name:"眼瞼肌束顫動（左側）",status:"✅已緩解",color:C.green,note:"與睡眠不足壓力相關，神經傳導左側R1延長"},
             {n:"②",name:"高血壓",status:"💊用藥中",color:C.amber,note:"舒脈康5/40，目標<125/80"},
             {n:"③",name:"雙側髂總動脈瘤",status:"⚠️追蹤",color:C.red,note:"CTA確診，每6個月心臟科追蹤大小"},
             {n:"④",name:"LAD1冠狀動脈35%狹窄",status:"⚠️追蹤",color:C.red,note:"輕度<50%無需介入，保栓通+定期追蹤"},
-            {n:"⑤",name:"肝酶升高",status:"📈監測",color:C.amber,note:"ALT 63.54，與脂肪肝相關，3個月追蹤"},
+            {n:"⑤",name:"肝酶升高",status:"📈監測",color:C.amber,note:"ALT {{alt}}，與脂肪肝相關，3個月追蹤"},
             {n:"⑥",name:"高尿酸血症",status:"📈監測",color:C.amber,note:"7.95 mg/dL，多喝水少紅肉"},
             {n:"⑦",name:"脂肪肝 Grade II",status:"⚠️惡化",color:C.red,note:"從G1進展，飲食+運動+咖啡是核心對策"},
           ];
@@ -1737,7 +1807,7 @@ const KBGroupSection=React.memo(()=>{
                         <span style={ST.S30}>{d.n} {d.name}</span>
                         <span style={{fontSize:10,color:d.color,fontWeight:700}}>{d.status}</span>
                       </div>
-                      <div style={{fontSize:11,color:C.textMuted,lineHeight:1.5}}>{d.note}</div>
+                      <div style={{fontSize:11,color:C.textMuted,lineHeight:1.5}}>{fillLabVars(d.note,labCtx)}</div>
                     </div>
                   ))}
                   <div style={{fontSize:10,color:C.textMuted,marginTop:8,lineHeight:1.6}}>
@@ -3828,7 +3898,7 @@ const HistoryTab=({hj})=>{ const{imagingHistory,labHistory,lightboxUrl,loadData,
   };
 
 // ═══ MealTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
-const MealTab=({hj})=>{ const{setTab,showToast}=hj;
+const MealTab=({hj})=>{ const{bpHistory,latestLab,setTab,showToast}=hj;
     const [mealType, setMealType] = useState("午餐");
     const [mealText, setMealText] = useState("");
     const [mealPhoto, setMealPhoto] = useState(null);
@@ -3854,11 +3924,11 @@ const MealTab=({hj})=>{ const{setTab,showToast}=hj;
 
 使用者背景（請針對此背景給出個人化分析）：
 - 55歲台灣男性，越南工作，體重66kg
-- 糖尿病前期（HbA1c 5.7%，空腹血糖偏高）
-- 脂肪肝 Grade II（ALT 63偏高）
-- HDL 35 mg/dL偏低（目標>40）
-- 尿酸7.95偏高（高尿酸血症）
-- 高血壓130/90用藥中（舒脈康5/40）
+- 糖尿病前期（HbA1c ${labVal(latestLab,"hba1c")}%、空腹血糖 ${labVal(latestLab,"glucose_ac")}）
+- 脂肪肝 Grade II（ALT ${labVal(latestLab,"alt")}）
+- HDL ${labVal(latestLab,"hdl")} mg/dL（目標>40）
+- 尿酸 ${labVal(latestLab,"uric_acid")}
+- 高血壓用藥中（舒脈康5/40），近期血壓 ${(()=>{const b=[...(bpHistory||[])].sort((x,y)=>String(y.date).localeCompare(String(x.date)))[0];return b?b.systolic+"/"+b.diastolic:"—";})()}
 - 雙側髂總動脈瘤+左前降支LAD1冠狀動脈35%狹窄
 - 服用保栓通Plavix（抗血小板，出血風險高）
 - 平日午晚餐：公司自助餐，只吃菜+魚雞牛豬，不吃白飯
@@ -4015,7 +4085,7 @@ const MealTab=({hj})=>{ const{setTab,showToast}=hj;
   };
 
 // ═══ RecordTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
-const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,deleteBP,editBPRecord,editSleepRecord,emptySleepForm,glucoseForm,hospitalList,imagingForm,imagingPhotoRef,imagingPhotos,recordTab,saveBP,saveGlucose,saveImaging,saveWeight,setBpForm,setEditBPRecord,setEditSleepRecord,setGlucoseForm,setImagingForm,setImagingPhotos,setRecordTab,setShowSleepPaste,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setWeightForm,showSleepPaste,showToast,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,updateBP,weightForm,weightHistory}=hj;
+const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,latestLab,deleteBP,editBPRecord,editSleepRecord,emptySleepForm,glucoseForm,hospitalList,imagingForm,imagingPhotoRef,imagingPhotos,recordTab,saveBP,saveGlucose,saveImaging,saveWeight,setBpForm,setEditBPRecord,setEditSleepRecord,setGlucoseForm,setImagingForm,setImagingPhotos,setRecordTab,setShowSleepPaste,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setWeightForm,showSleepPaste,showToast,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,updateBP,weightForm,weightHistory}=hj;
     const SUBS=[{key:"history",label:"📂歷史"},{key:"glucose",label:"🩸血糖"},{key:"bp",label:"💓血壓"},{key:"weight",label:"⚖️體重"},{key:"lab",label:"📋抽血"},{key:"imaging",label:"🔬影像"},{key:"meal",label:"🍱飲食"},{key:"exercise",label:"🏃運動"},{key:"sleep",label:"😴睡眠"}];
     return(
       <div className="fade-in" style={ST.S8}>
@@ -4506,7 +4576,7 @@ ${missing.map(f=>f.line+"：數字").join("\n")}
 ${weekData||"尚無記錄"}
 
 病患背景：55歲男性，越南工作，平均睡眠5小時58分，深層睡眠目前10-15%偏低，目標18-22%。
-已知影響：深層睡眠不足→血糖控制差（HbA1c 5.7%臨界）、血壓藥效打折、睾固酮下降。
+已知影響：深層睡眠不足→血糖控制差（目前HbA1c ${labVal(latestLab,"hba1c")}%）、血壓藥效打折、睾固酮下降。
 偶爾服用悠樂丁Eurodin 2mg（BZD，抑制深層睡眠）。
 
 請分析：
@@ -5058,7 +5128,7 @@ ${meds.length>0?meds.map(m=>`・${m.name}${m.dose?" "+m.dose:""}${m.timing?"（"
       if(!key){showToast("⚠️ 請先設定API金鑰");setTab("setting");return;}
       setAiQLoading(true);
       try{
-        const ctx=`病患背景：55歲台灣男性、糖尿病前期HbA1c ${latestLab?.hba1c||5.8}%、脂肪肝G1、HDL ${latestLab?.hdl||31}偏低、血壓130/90用藥中、血小板126偏低+Plavix。請用繁體中文回答，不用markdown符號：${aiQuestion}`;
+        const ctx=`病患背景：55歲台灣男性、糖尿病前期HbA1c ${labVal(latestLab,"hba1c")}%、脂肪肝G2、HDL ${labVal(latestLab,"hdl")}、ALT ${labVal(latestLab,"alt")}、eGFR ${labVal(latestLab,"egfr")}、血壓 ${latestBpText(bpHistory)||"—"} 用藥中、血小板 ${labVal(latestLab,"platelet")}+Plavix。請用繁體中文回答，不用markdown符號：${aiQuestion}`;
         const result=await callAI([{role:"user",content:ctx}]);
         setAiAnswer(result);
       }catch(e){showToast("❌ "+e.message);}
@@ -5270,7 +5340,7 @@ const StarMatrix=React.memo(({title,rows})=>(
   </div>
 ));
 
-const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArticle,selectedKnowledge,selectedMedicine,setCustomArticles,setKbTab,setLightboxUrl,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,showAddArticle,showToast}=hj;
+const KnowledgeTab=({hj})=>{ const{bpHistory,customArticles,kbTab,labHistory,selectedArticle,selectedKnowledge,selectedMedicine,setCustomArticles,setKbTab,setLightboxUrl,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,showAddArticle,showToast}=hj;
     const [kbSearch, setKbSearch] = useState("");
     const [showStarMatrix, setShowStarMatrix] = useState(false); // ★ v4.76 星等一覽表收合
     const [openGroup, setOpenGroup] = useState(null);
@@ -5288,6 +5358,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
     const [uploadingPhoto, setUploadingPhoto] = useState(false);
     const articlePhotoRef = React.useRef();
     const latestLab = labHistory.length > 0 ? labHistory[labHistory.length-1] : null;
+    const labCtx = labCtxOf(latestLab, bpHistory); // ★ v4.94 文案佔位符用：最新抽血＋最新血壓
     const allArticles = [...BUILTIN_ARTICLES, ...customArticles];
 
     const saveCustomArticle = () => {
@@ -5337,28 +5408,28 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
           </div>
           <div className="card">
             <div className="card-title">說明</div>
-            <div style={{fontSize:13,lineHeight:1.8,color:C.text}}>{m.desc}</div>
+            <div style={{fontSize:13,lineHeight:1.8,color:C.text}}>{fillLabVars(m.desc,labCtx)}</div>
           </div>
           <div className="card">
             <div className="card-title">主要好處</div>
             {m.benefits.map((b,i)=>(
               <div key={i} style={{display:"flex",gap:10,padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
                 <span style={ST.S17}>✓</span>
-                <span style={{fontSize:13,color:C.text}}>{b}</span>
+                <span style={{fontSize:13,color:C.text}}>{fillLabVars(b,labCtx)}</span>
               </div>
             ))}
           </div>
           <div className="card">
             <div className="card-title">建議用量</div>
-            <div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{m.dosage}</div>
+            <div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{fillLabVars(m.dosage,labCtx)}</div>
           </div>
           <div className="card">
             <div className="card-title">注意事項</div>
-            <div style={{fontSize:13,color:C.amber,lineHeight:1.8}}>{m.caution}</div>
+            <div style={{fontSize:13,color:C.amber,lineHeight:1.8}}>{fillLabVars(m.caution,labCtx)}</div>
           </div>
           <div className="card" style={{border:`1px solid ${C.amber}44`,background:"rgba(255,179,71,0.06)"}}>
             <div className="card-title">針對你的建議</div>
-            <div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{m.personal}</div>
+            <div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{fillLabVars(m.personal,labCtx)}</div>
           </div>
         </div>
       );
@@ -5367,7 +5438,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
     // ── 文章詳細頁 ──
     if(selectedArticle){
       const art = selectedArticle;
-      const paragraphs = art.content.split("\n").map((line,i)=>{
+      const paragraphs = fillLabVars(art.content,labCtx).split("\n").map((line,i)=>{
         if(line.startsWith("**")&&line.endsWith("**")){
           return <div key={i} style={{fontWeight:700,color:C.green,marginTop:12,marginBottom:4,fontSize:14}}>{line.replace(/\*\*/g,"")}</div>;
         }
@@ -5445,19 +5516,84 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
               <div style={ST.S18}>{item.group}</div>
             </div>
           </div>
-          <div className="card"><div className="card-title">說明</div><div style={{fontSize:14,lineHeight:1.8,color:C.text}}>{item.desc}</div></div>
+          <div className="card"><div className="card-title">說明</div><div style={{fontSize:14,lineHeight:1.8,color:C.text}}>{fillLabVars(item.desc,labCtx)}</div></div>
           <div className="card"><div className="card-title">正常範圍</div><div style={{fontSize:14,color:C.green,lineHeight:1.8}}>{item.range}</div></div>
           <div className="card">
             <div className="card-title">數值意義</div>
             <div style={{padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
               <div style={{fontSize:11,color:C.red,marginBottom:4}}>偏高代表</div>
-              <div style={{fontSize:13,lineHeight:1.7}}>{item.high}</div>
+              <div style={{fontSize:13,lineHeight:1.7}}>{fillLabVars(item.high,labCtx)}</div>
             </div>
             <div style={{padding:"8px 0"}}>
               <div style={{fontSize:11,color:C.blue,marginBottom:4}}>偏低代表</div>
-              <div style={{fontSize:13,lineHeight:1.7}}>{item.low}</div>
+              <div style={{fontSize:13,lineHeight:1.7}}>{fillLabVars(item.low,labCtx)}</div>
             </div>
           </div>
+          {item.noLab&&item.myResult&&(
+            <div className="card" style={{border:`1px solid ${item.color}44`}}>
+              <div className="card-title">我的檢查結果</div>
+              <div style={{fontSize:11,color:C.textMuted,marginBottom:8}}>
+                {item.myResult.date} · {item.myResult.hospital}
+              </div>
+              <div style={{fontSize:12,lineHeight:1.8,color:C.text,background:C.bg,
+                borderRadius:8,padding:"10px 12px",marginBottom:10}}>
+                {item.myResult.overall}
+              </div>
+              <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch",
+                border:`1px solid ${C.border}`,borderRadius:8,marginBottom:12}}>
+                <table style={{borderCollapse:"collapse",fontSize:11,minWidth:360,width:"100%"}}>
+                  <thead>
+                    <tr>
+                      <th style={{position:"sticky",left:0,background:C.bgCard,textAlign:"left",
+                        padding:"6px 8px",color:C.textMuted,fontWeight:600,
+                        borderBottom:`1px solid ${C.border}`,whiteSpace:"nowrap",zIndex:1}}>項目</th>
+                      <th style={{padding:"6px 6px",color:C.textMuted,fontWeight:600,
+                        borderBottom:`1px solid ${C.border}`}}>右</th>
+                      <th style={{padding:"6px 6px",color:C.textMuted,fontWeight:600,
+                        borderBottom:`1px solid ${C.border}`}}>左</th>
+                      <th style={{padding:"6px 8px",color:C.textMuted,fontWeight:600,
+                        borderBottom:`1px solid ${C.border}`,whiteSpace:"nowrap"}}>參考</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {item.myResult.rows.map((r,ri)=>{
+                      const vc=r.st==="warn"?C.amber:r.st==="note"?C.textMuted:C.text;
+                      const bb=ri<item.myResult.rows.length-1?`1px solid ${C.border}55`:"none";
+                      return(
+                        <tr key={ri}>
+                          <td style={{position:"sticky",left:0,background:C.bgCard,padding:"5px 8px",
+                            color:C.text,whiteSpace:"nowrap",borderBottom:bb,zIndex:1}}>{r.n}</td>
+                          <td style={{padding:"5px 6px",textAlign:"center",color:vc,
+                            fontWeight:r.st==="warn"?700:400,borderBottom:bb,whiteSpace:"nowrap"}}>{r.r}</td>
+                          <td style={{padding:"5px 6px",textAlign:"center",color:vc,
+                            fontWeight:r.st==="warn"?700:400,borderBottom:bb,whiteSpace:"nowrap"}}>{r.l}</td>
+                          <td style={{padding:"5px 8px",textAlign:"center",color:C.textMuted,
+                            whiteSpace:"nowrap",borderBottom:bb}}>{r.ref}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{fontSize:11,fontWeight:700,color:C.green,letterSpacing:1,marginBottom:6}}>判讀重點</div>
+              {item.myResult.notes.map((n,ni)=>(
+                <div key={ni} style={{fontSize:12,color:C.text,lineHeight:1.8,marginBottom:5,
+                  display:"flex",gap:6}}>
+                  <span style={{color:C.green}}>・</span><span>{n}</span>
+                </div>
+              ))}
+              <div style={{marginTop:10,padding:"9px 11px",background:"rgba(255,179,71,0.08)",
+                border:`1px solid ${C.amber}44`,borderRadius:8,fontSize:11,
+                color:C.textMuted,lineHeight:1.8}}>
+                <span style={{color:C.amber,fontWeight:700}}>⚠️ 檢查範圍</span><br/>
+                {item.myResult.missing}
+              </div>
+              <div style={{fontSize:10,color:C.textMuted,marginTop:8,lineHeight:1.6}}>
+                以上為一般參考值對照，非診斷；正式判讀以醫師報告為準。
+              </div>
+            </div>
+          )}
+          {!item.noLab&&(
           <div className="card" style={{border:`1px solid ${item.color}44`}}>
             <div className="card-title">你的最新值</div>
             {hasVal?(
@@ -5478,18 +5614,19 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
             )}
             {hasVal&&<div style={{fontSize:11,color:C.textMuted,marginTop:6}}>來自最新報告：{fmtDateFull(latestLab?.date)} {latestLab?.hospital}</div>}
           </div>
+          )}
           <div className="card">
             <div className="card-title">改善建議</div>
             {item.tips.map((tip,i)=>(
               <div key={i} style={{display:"flex",gap:10,padding:"10px 0",borderBottom:`1px solid ${C.border}`}}>
                 <span style={{color:C.green,fontWeight:700,minWidth:20}}>{i+1}</span>
-                <span style={{fontSize:13,lineHeight:1.7}}>{tip}</span>
+                <span style={{fontSize:13,lineHeight:1.7}}>{fillLabVars(tip,labCtx)}</span>
               </div>
             ))}
           </div>
           <div className="card">
             <div className="card-title">相關指標</div>
-            <div style={{fontSize:13,color:C.textMuted,lineHeight:1.7}}>{item.related}</div>
+            <div style={{fontSize:13,color:C.textMuted,lineHeight:1.7}}>{fillLabVars(item.related,labCtx)}</div>
           </div>
         </div>
       );
@@ -5602,7 +5739,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
         </div>
 
         {/* 我的診斷卡片（2025/03住院確診） */}
-        {!searchLower&&<KBGroupSection/>}
+        {!searchLower&&<KBGroupSection labCtx={labCtx}/>}
 
         {/* Tab 切換 */}
         {!searchLower&&(
@@ -5647,7 +5784,11 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
           <>
             <div style={{background:"rgba(255,179,71,0.08)",border:"1px solid rgba(255,179,71,0.25)",borderRadius:14,padding:14,marginBottom:16}}>
               <div style={{fontSize:13,fontWeight:700,color:C.amber,marginBottom:6}}>📌 糖尿病前期專區</div>
-              <div style={ST.S29}>HbA1c 5.97% + 家族史 T2D = 高風險群<br/>好消息：糖尿病前期是可逆的，現在介入效果最好！</div>
+              <div style={ST.S29}>
+                HbA1c {labVal(latestLab,"hba1c")}% + 家族史 T2D = 高風險群
+                {latestLab?.date&&<span style={{color:C.textMuted}}>（{fmtDateFull(latestLab.date)}）</span>}
+                <br/>好消息：糖尿病前期是可逆的，現在介入效果最好！
+              </div>
             </div>
             {(()=>{
               const groupList = groups.map(group=>({
@@ -5885,7 +6026,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
                     <span style={{fontSize:14,flexShrink:0}}>{item.icon}</span>
                     <div>
                       <div style={{fontSize:11,fontWeight:700,color:C.text,marginBottom:1}}>{item.label}</div>
-                      <div style={ST.S9}>{item.desc}</div>
+                      <div style={ST.S9}>{fillLabVars(item.desc,labCtx)}</div>
                     </div>
                   </div>
                 ))}
@@ -5934,7 +6075,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
                   ].map((item,i)=>(
                     <div key={i} style={{padding:"7px 0",borderBottom:`1px solid ${C.border}`}}>
                       <div style={{fontSize:12,fontWeight:600,color:C.text,marginBottom:2}}>{item.title}</div>
-                      <div style={ST.S9}>{item.desc}</div>
+                      <div style={ST.S9}>{fillLabVars(item.desc,labCtx)}</div>
                     </div>
                   ))}
                 </div>
@@ -5949,7 +6090,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
                   ].map((item,i)=>(
                     <div key={i} style={{padding:"7px 0",borderBottom:`1px solid ${C.border}`}}>
                       <div style={{fontSize:12,fontWeight:600,color:item.color,marginBottom:2}}>{item.title}</div>
-                      <div style={ST.S9}>{item.desc}</div>
+                      <div style={ST.S9}>{fillLabVars(item.desc,labCtx)}</div>
                     </div>
                   ))}
                 </div>
@@ -5978,7 +6119,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
                   pros:[
                     "護肝最強飲料：每天2杯以上可降低ALT/GGT、減少脂肪肝纖維化風險，有大量實證",
                     "改善胰島素敏感性：綠原酸降低T2D風險約25-30%，對糖尿病前期直接有效",
-                    "輕微升HDL：對你的HDL 30.94有加成",
+                    `輕微升HDL：對你的HDL ${labVal(latestLab,"hdl")}有加成`,
                     "護大腦：長期降低阿茲海默症和帕金森風險",
                   ],
                   cons:[
@@ -6030,7 +6171,7 @@ const KnowledgeTab=({hj})=>{ const{customArticles,kbTab,labHistory,selectedArtic
               ))}
               {DINNER.map(item=><ItemCard key={item.name} item={item}/>)}
               <div style={{fontSize:11,color:C.textMuted,textAlign:"center",marginTop:8,lineHeight:1.7}}>
-                針對弱項：HDL 30.94 · 脂肪肝G1 · 血糖前期 · 血壓130/90<br/>
+                針對弱項：HDL {labVal(latestLab,"hdl")} · ALT {labVal(latestLab,"alt")} · HbA1c {labVal(latestLab,"hba1c")}% · 脂肪肝<br/>
                 8週後抽血對照雷達圖驗證效果 💪
               </div>
             </>
@@ -6074,6 +6215,10 @@ const KnowledgeCard=React.memo(({item,latestLab,onSelect})=>{
                   最新值：{fmtLabVal(item.key,yourVal)} {LAB_STATUS[item.key]?.unit||""}
                 </div>
               )
+            ):item.noLab?(
+              <div style={{fontSize:11,color:item.color,marginTop:2}}>
+                {item.myResult?item.myResult.date+" 已判讀":"判讀說明"}
+              </div>
             ):(
               <div style={ST.S18}>尚無記錄</div>
             )}
