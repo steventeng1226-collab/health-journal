@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.94"; // v4.94: 消除全App硬編碼舊檢驗值（eGFR68→實際106.5等），改為{{指標}}佔位符自動帶入最新抽血值
+const VERSION = "v4.95"; // v4.95: 首頁重排——今日待辦置頂（到期項目+未量血壓），AI評估/警報/抽血/定期提醒改為可收合
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -2403,6 +2403,80 @@ const ST = {
   S37: {fontSize:12,fontWeight:700,color:"#ffb347",marginBottom:4},
 };
 
+// ★ v4.95 可收合區塊：標題列常駐（可帶徽章），內容預設收合，開合狀態記在本機
+const Fold=({id,title,sub,badge,badgeColor,children})=>{
+  const [open,setOpen]=React.useState(()=>LS.get("hj_fold_"+id,"0")==="1");
+  return(
+    <div style={{marginBottom:open?4:8}}>
+      <div onClick={()=>{const n=!open;setOpen(n);LS.set("hj_fold_"+id,n?"1":"0");}}
+        style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,cursor:"pointer",
+          background:C.bgCard,border:`1px solid ${open?C.borderBright:C.border}`,borderRadius:12,
+          padding:"11px 14px",marginBottom:open?8:0}}>
+        <div style={{display:"flex",alignItems:"baseline",gap:8,minWidth:0}}>
+          <span style={{fontSize:13,fontWeight:700,color:C.text,whiteSpace:"nowrap"}}>{title}</span>
+          {sub&&<span style={{fontSize:10,color:C.textMuted}}>{sub}</span>}
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
+          {badge?<span style={{fontSize:11,fontWeight:700,color:badgeColor||C.textMuted}}>{badge}</span>:null}
+          <span style={{fontSize:11,color:C.textMuted}}>{open?"▲":"▼"}</span>
+        </div>
+      </div>
+      {open&&children}
+    </div>
+  );
+};
+
+// ★ v4.95 今日待辦：到期／14天內到期的追蹤項目＋今日未量血壓，集中在首頁最上方
+const TodoCard=({reminders,bpHistory,setEditReminder,setTab,setRecordTab})=>{
+  const t0=new Date(new Date().toDateString());
+  const due=(Array.isArray(reminders)?reminders:[])
+    .map(r=>({r,left:Math.ceil((new Date(r.nextDate)-t0)/86400000)}))
+    .filter(x=>!isNaN(x.left)&&x.left<=14)
+    .sort((a,b)=>a.left-b.left);
+  const todayStr=today();
+  const bpDone=(bpHistory||[]).some(r=>normalizeDate(r.date)===todayStr);
+  const count=due.length+(bpDone?0:1);
+  if(count===0){
+    return(
+      <div style={{fontSize:12,color:C.green,background:"rgba(46,204,138,0.08)",border:`1px solid ${C.green}33`,
+        borderRadius:12,padding:"10px 14px",marginBottom:12}}>✅ 今日無待辦</div>
+    );
+  }
+  const hasOver=due.some(x=>x.left<=0);
+  const row={display:"flex",alignItems:"center",gap:10,padding:"9px 0"};
+  return(
+    <div className="card" style={{padding:"12px 14px",border:`1px solid ${hasOver?C.red+"88":C.amber+"66"}`}}>
+      <div style={{fontSize:13,fontWeight:700,color:C.text,marginBottom:2}}>
+        📌 今日待辦 <span style={{color:hasOver?C.red:C.amber}}>{count}</span>
+      </div>
+      {!bpDone&&(
+        <div style={{...row,borderBottom:due.length?`1px solid ${C.border}`:"none",cursor:"pointer"}}
+          onClick={()=>{setTab("record");setRecordTab("bp");}}>
+          <span style={{fontSize:18}}>💓</span>
+          <div style={{flex:1,fontSize:13,color:C.text}}>今日血壓尚未記錄</div>
+          <span style={{fontSize:12,color:C.green,fontWeight:700}}>去記錄 ›</span>
+        </div>
+      )}
+      {due.map((x,i)=>{
+        const col=x.left<=0?C.red:C.amber;
+        return(
+          <div key={x.r.id||i} style={{...row,borderBottom:i<due.length-1?`1px solid ${C.border}`:"none"}}>
+            <span style={{fontSize:18}}>{x.r.icon||"📅"}</span>
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:13,color:C.text}}>{x.r.title}</div>
+              <div style={{fontSize:10,color:col,marginTop:1}}>
+                {x.left<0?`逾期 ${-x.left} 天`:x.left===0?"今天到期":`${x.left} 天後到期`} · {x.r.nextDate}
+              </div>
+            </div>
+            <button className="btn-sm" style={{fontSize:11,padding:"5px 10px"}}
+              onClick={()=>setEditReminder(x.r)}>更新日期</button>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 // ═══ LineChart（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
 const LineChart=React.memo(({datasets,min=0,max=200,refLines=[],height=120,statusKey=null})=>{
     const hasData=datasets&&datasets.some(d=>d.data.length>0);
@@ -2731,7 +2805,9 @@ const LabReportTab=({hj})=>{ const{apiKey,handlePhotoChange,hospitalList,labForm
   };
 
 // ═══ HomeTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
-const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHistory,dailyGreeting,detectHealthAlerts,editReminder,exerciseLog,generateDailyGreeting,generateOverallReport,glucoseHistory,greetingLoading,imagingHistory,isOnline,labHistory,lastSync,latestLab,loading,overallDate,overallLoading,overallReport,overdueReminders,reminders,setDailyGreeting,setEditReminder,setExerciseLog,setKbTab,setRecordTab,setSelectedKnowledge,setShowOverdue,setTab,setTrendItem,showOverdue,showToast,syncStatus,updateReminderDate,weightHistory}=hj; return(
+const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHistory,dailyGreeting,detectHealthAlerts,editReminder,exerciseLog,generateDailyGreeting,generateOverallReport,glucoseHistory,greetingLoading,imagingHistory,isOnline,labHistory,lastSync,latestLab,loading,overallDate,overallLoading,overallReport,overdueReminders,reminders,setDailyGreeting,setEditReminder,setExerciseLog,setKbTab,setRecordTab,setSelectedKnowledge,setShowOverdue,setTab,setTrendItem,showOverdue,showToast,syncStatus,updateReminderDate,weightHistory}=hj;
+  const hjAlerts=detectHealthAlerts();
+  return(
     <div className="fade-in" style={ST.S8}>
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16,position:"relative"}}>
         <div style={ST.S22}>
@@ -2749,54 +2825,12 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
             </div>
           </div>
         </div>
-        {overdueReminders.length>0&&(
-          <div onClick={()=>setShowOverdue(v=>!v)} style={{cursor:"pointer"}}>
-            <div style={{background:C.red,borderRadius:20,padding:"4px 10px",fontSize:12,color:"white"}}>{overdueReminders.length} 項到期 {showOverdue?"▲":"▼"}</div>
-            {showOverdue&&(
-              <div style={{position:"absolute",right:16,top:56,background:C.bgCard2,border:`1px solid ${C.red}66`,borderRadius:10,padding:"8px 12px",zIndex:100,minWidth:180}}>
-                {overdueReminders.map(r=>(
-                  <div key={r.id} style={{fontSize:12,color:C.red,padding:"4px 0",borderBottom:`1px solid ${C.border}`}}>
-                    📅 {r.title||r.type}
-                  </div>
-                ))}
-                <div style={{fontSize:10,color:C.textMuted,marginTop:4}}>點擊設定頁查看詳情</div>
-              </div>
-            )}
-          </div>
-        )}
       </div>
       {loading&&<div style={{position:"fixed",top:10,right:10,zIndex:999,background:"rgba(20,20,20,0.92)",border:`1px solid ${C.border}`,borderRadius:20,padding:"4px 12px",fontSize:11,color:C.textMuted,pointerEvents:"none"}}><span className="spin">⟳</span> 同步中</div>}
       {!isOnline&&<div style={{background:"rgba(255,179,71,0.1)",border:"1px solid rgba(255,179,71,0.3)",borderRadius:10,padding:"8px 12px",marginBottom:10,fontSize:12,color:C.amber,textAlign:"center"}}>📴 離線模式 · 顯示本地快取資料</div>}
-      {/* ★ v4.82 拿藥提醒 */}
+      {/* ★ v4.95 首頁重排：①今日待辦 ②今日狀態 ③快速記錄 ④以下皆可收合 */}
+      <TodoCard reminders={reminders} bpHistory={bpHistory} setEditReminder={setEditReminder} setTab={setTab} setRecordTab={setRecordTab}/>
       <RefillCard showToast={showToast}/>
-      {/* 每日AI顧問問候 */}
-      <div style={{background:"linear-gradient(135deg,rgba(46,204,138,0.12),rgba(52,152,219,0.12))",
-        border:`1px solid ${C.green}44`,borderRadius:12,padding:"12px 14px",marginBottom:12}}>
-        <div style={{fontSize:10,color:C.green,fontWeight:700,letterSpacing:1,marginBottom:6,
-          display:"flex",alignItems:"center",justifyContent:"space-between"}}>
-          <span>🤖 健康顧問</span>
-          <button onClick={()=>{LS.remove("hj_daily_greeting");setDailyGreeting(null);generateDailyGreeting(true);}}
-            style={{fontSize:9,color:C.textMuted,background:"none",border:"none",cursor:"pointer",padding:0}}>
-            重新產生
-          </button>
-        </div>
-        {greetingLoading
-          ?<div style={ST.S6}>⏳ 顧問正在思考中...</div>
-          :dailyGreeting
-            ?<div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{dailyGreeting}</div>
-            :<div style={ST.S6}>
-                ⏰ 該更新了 — 按「重新產生」取得今日問候
-                {!localStorage.getItem("hj_apikey")&&<span>（請先設定API金鑰）</span>}
-              </div>
-        }
-      </div>
-      <div style={{background:"rgba(255,179,71,0.1)",border:"1px solid rgba(255,179,71,0.3)",borderRadius:12,padding:"10px 14px",marginBottom:12,display:"flex",alignItems:"center",gap:10}}>
-        <span style={ST.S14}>⚠️</span>
-        <div>
-          <div style={{fontSize:12,fontWeight:600,color:C.amber}}>糖尿病前期 + 家族史 T2D</div>
-          <div style={ST.S3}>HbA1c {latestLab?.hba1c||"5.8"}% · 需積極管理</div>
-        </div>
-      </div>
       {/* 今日狀態整合卡片 */}
       {(()=>{
         // 健康分數
@@ -2936,6 +2970,36 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
           </div>
         );
       })()}
+      <div className="card">
+        <div className="card-title">快速記錄</div>
+        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+          {(()=>{
+            const todayStr=today();
+            const exDone=exerciseLog.some(r=>normalizeDate(r.date)===todayStr);
+            const bpDone=bpHistory.some(r=>normalizeDate(r.date)===todayStr);
+            const gluDone=glucoseHistory.some(r=>normalizeDate(r.date)===todayStr);
+            const dotMap={glucose:!gluDone,bp:!bpDone,weight:false,lab:false,meal:false,exercise:!exDone};
+            return [{label:"血糖",icon:"🩸",sub:"glucose"},{label:"血壓",icon:"💓",sub:"bp"},{label:"體重",icon:"⚖️",sub:"weight"},{label:"抽血報告",icon:"📋",sub:"lab"},{label:"飲食",icon:"🍱",sub:"meal"},{label:"運動",icon:"🏃",sub:"exercise"}].map(item=>(
+              <div key={item.label} onClick={()=>{setTab("record");setRecordTab(item.sub)}}
+                style={{background:C.bg,border:`1px solid ${dotMap[item.sub]?C.amber:C.border}`,borderRadius:10,padding:"8px 12px",fontSize:12,color:dotMap[item.sub]?C.amber:C.textMuted,cursor:"pointer",display:"flex",alignItems:"center",gap:6,position:"relative"}}>
+                {item.icon} {item.label}
+                {dotMap[item.sub]&&<div style={{position:"absolute",top:4,right:4,width:6,height:6,borderRadius:"50%",background:C.amber}}/>}
+              </div>
+            ));
+          })()}
+        </div>
+      </div>
+      <Fold id="alert" title="🚨 健康警報與提醒" badge={hjAlerts.length>0?`${hjAlerts.length} 則`:""} badgeColor={C.amber}>
+      {/* 健康警報（階段四自動標記）*/}
+      {<SleepAdviceSection detectHealthAlerts={detectHealthAlerts}/>}
+
+      <div style={{background:"rgba(255,179,71,0.1)",border:"1px solid rgba(255,179,71,0.3)",borderRadius:12,padding:"10px 14px",marginBottom:12,display:"flex",alignItems:"center",gap:10}}>
+        <span style={ST.S14}>⚠️</span>
+        <div>
+          <div style={{fontSize:12,fontWeight:600,color:C.amber}}>糖尿病前期 + 家族史 T2D</div>
+          <div style={ST.S3}>HbA1c {latestLab?.hba1c||"5.8"}% · 需積極管理</div>
+        </div>
+      </div>
       {/* 睡眠不足提醒 */}
       {(()=>{
         const now=new Date();
@@ -2968,32 +3032,34 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
           </div>
         );
       })()}
+      </Fold>
+      <Fold id="ai" title="🤖 AI 顧問與評估" badge={dailyGreeting?"":"待更新"} badgeColor={C.textMuted}>
+      {/* 每日AI顧問問候 */}
+      <div style={{background:"linear-gradient(135deg,rgba(46,204,138,0.12),rgba(52,152,219,0.12))",
+        border:`1px solid ${C.green}44`,borderRadius:12,padding:"12px 14px",marginBottom:12}}>
+        <div style={{fontSize:10,color:C.green,fontWeight:700,letterSpacing:1,marginBottom:6,
+          display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <span>🤖 健康顧問</span>
+          <button onClick={()=>{LS.remove("hj_daily_greeting");setDailyGreeting(null);generateDailyGreeting(true);}}
+            style={{fontSize:9,color:C.textMuted,background:"none",border:"none",cursor:"pointer",padding:0}}>
+            重新產生
+          </button>
+        </div>
+        {greetingLoading
+          ?<div style={ST.S6}>⏳ 顧問正在思考中...</div>
+          :dailyGreeting
+            ?<div style={{fontSize:13,color:C.text,lineHeight:1.8}}>{dailyGreeting}</div>
+            :<div style={ST.S6}>
+                ⏰ 該更新了 — 按「重新產生」取得今日問候
+                {!localStorage.getItem("hj_apikey")&&<span>（請先設定API金鑰）</span>}
+              </div>
+        }
+      </div>
       {/* 整體健康評估摘要（每週自動，首頁顯眼位置）*/}
       {<AIReportSection generateOverallReport={generateOverallReport} overallDate={overallDate} overallLoading={overallLoading} overallReport={overallReport} setTab={setTab}/>}
       {/* 複合健康提醒（從週報萃取跨維度警示）*/}
       {<WeeklyReportSection aiReport={aiReport} aiReportDate={aiReportDate} setTab={setTab}/>}
-      {/* 健康警報（階段四自動標記）*/}
-      {<SleepAdviceSection detectHealthAlerts={detectHealthAlerts}/>}
-
-      <div className="card">
-        <div className="card-title">快速記錄</div>
-        <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
-          {(()=>{
-            const todayStr=today();
-            const exDone=exerciseLog.some(r=>normalizeDate(r.date)===todayStr);
-            const bpDone=bpHistory.some(r=>normalizeDate(r.date)===todayStr);
-            const gluDone=glucoseHistory.some(r=>normalizeDate(r.date)===todayStr);
-            const dotMap={glucose:!gluDone,bp:!bpDone,weight:false,lab:false,meal:false,exercise:!exDone};
-            return [{label:"血糖",icon:"🩸",sub:"glucose"},{label:"血壓",icon:"💓",sub:"bp"},{label:"體重",icon:"⚖️",sub:"weight"},{label:"抽血報告",icon:"📋",sub:"lab"},{label:"飲食",icon:"🍱",sub:"meal"},{label:"運動",icon:"🏃",sub:"exercise"}].map(item=>(
-              <div key={item.label} onClick={()=>{setTab("record");setRecordTab(item.sub)}}
-                style={{background:C.bg,border:`1px solid ${dotMap[item.sub]?C.amber:C.border}`,borderRadius:10,padding:"8px 12px",fontSize:12,color:dotMap[item.sub]?C.amber:C.textMuted,cursor:"pointer",display:"flex",alignItems:"center",gap:6,position:"relative"}}>
-                {item.icon} {item.label}
-                {dotMap[item.sub]&&<div style={{position:"absolute",top:4,right:4,width:6,height:6,borderRadius:"50%",background:C.amber}}/>}
-              </div>
-            ));
-          })()}
-        </div>
-      </div>
+      </Fold>
       {/* 最新抽血報告數值 */}
       {latestLab && (()=>{
         
@@ -3024,11 +3090,10 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
         const tipKeys = [...new Set([...alerts,...warns].map(f=>f.key))];
         const tips = tipKeys.flatMap(k=>TIPS_MAP[k]||[]).slice(0,4);
         return(
+          <Fold id="lab" title="📋 最新抽血報告" sub={fmtDate(latestLab.date)}
+            badge={alerts.length>0?`異常 ${alerts.length}`:warns.length>0?`注意 ${warns.length}`:"正常"}
+            badgeColor={alerts.length>0?C.red:warns.length>0?C.amber:C.green}>
           <div className="card">
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
-              <div className="card-title" style={ST.S33}>最新抽血報告</div>
-              <div style={ST.S3}>{fmtDate(latestLab.date)}</div>
-            </div>
             {alerts.length===0&&warns.length===0?(
               <div style={{fontSize:13,color:C.green,padding:"8px 0"}}>✅ 所有追蹤指標均正常</div>
             ):(
@@ -3074,12 +3139,14 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
               </div>
             )}
           </div>
+          </Fold>
         );
       })()}
 
+      <Fold id="rem" title="📅 定期健康提醒" badge={`${reminders.length} 項`} badgeColor={C.textMuted}>
       <div className="card">
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
-          <div className="card-title" style={ST.S33}>定期健康提醒</div>
+          <div className="card-title" style={ST.S33}>全部追蹤項目</div>
           {!reminders.some(r=>r.id==="HF01")&&(
             <button onClick={addHospitalFollowups}
               style={{padding:"5px 10px",borderRadius:8,fontSize:11,cursor:"pointer",fontWeight:600,
@@ -3114,6 +3181,7 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
           );
         })}
       </div>
+      </Fold>
       {editReminder&&<ReminderEditModal editReminder={editReminder} imagingHistory={imagingHistory} labHistory={labHistory} setEditReminder={setEditReminder} updateReminderDate={updateReminderDate}/>}
     </div>
   );};
