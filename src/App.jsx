@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.95"; // v4.95: 首頁重排——今日待辦置頂（到期項目+未量血壓），AI評估/警報/抽血/定期提醒改為可收合
+const VERSION = "v4.96"; // v4.96: 記錄頁分層、設定頁四組收合、拿藥保留前兩次日期、血糖/體重可編輯、NCS入神經watch、新警報自動展開
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -572,7 +572,7 @@ const ORGAN_SYSTEMS = [
   {
     key:"neuro", icon:"🧠", name:"神經系統",
     types:["腦部MRI","頭部CT","腦電圖EEG","神經傳導檢查","脊椎MRI"],
-    watch:["左側眼瞼反射R1傳導異常（已緩解）"],
+    watch:["左側眼瞼反射R1傳導異常（已緩解）","上肢NCS 2026-10-30：速度正常，尺神經運動波幅偏低（右3.9／左4.9 mV）","下肢未測，糖尿病周邊神經病變尚未排除（待正式報告）"],
     nextCheck:"", interval:"症狀復發再追蹤",
   },
   {
@@ -1734,6 +1734,143 @@ const BPRecordSection=({bpForm,bpHistory,deleteBP,editBPRecord,saveBP,setBpForm,
           );
         };
 
+// ★ v4.96 血糖／體重 近期記錄＋編輯 Modal（比照血壓；模組層元件，hooks 不在 IIFE 內）
+const RecListShell=({title,rows,render,onEdit,onDelete})=>(
+  rows.length>0?(
+    <div className="card">
+      <div className="card-title">{title} <span style={{fontSize:10,color:C.textMuted,fontWeight:400}}>點擊編輯</span></div>
+      {rows.map((r,i)=>(
+        <div key={r.id||i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",
+          padding:"8px 0",borderBottom:i<rows.length-1?`1px solid ${C.border}`:"none"}}>
+          <div onClick={()=>onEdit({...r})} style={{flex:1,cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}}>
+            {render(r)}
+          </div>
+          {r.id&&(
+            <button onClick={()=>onDelete(r.id)}
+              style={{background:"none",border:`1px solid ${C.red}44`,borderRadius:6,color:C.red,fontSize:11,padding:"4px 8px",cursor:"pointer",marginLeft:10}}>
+              刪除
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  ):null
+);
+
+const GlucoseListSection=({glucoseHistory,setGlucoseHistory,showToast})=>{
+  const [edit,setEdit]=React.useState(null);
+  const rows=[...(glucoseHistory||[])].sort((a,b)=>normalizeDate(b.date).localeCompare(normalizeDate(a.date))||String(b.time||"").localeCompare(String(a.time||""))).slice(0,10);
+  const save=async()=>{
+    const v=parseFloat(edit.value_mgdl);
+    if(isNaN(v)||v<=0){showToast("⚠️ 請輸入正確血糖值");return;}
+    const rec={...edit,date:normalizeDate(edit.date),value_mgdl:v,value_original:edit.unit_original==="mmol/L"?Math.round(v/18.016*10)/10:v};
+    const r=await api.post("update","daily_glucose",rec);
+    if(r?.success){setGlucoseHistory(prev=>prev.map(g=>g.id===rec.id?rec:g));setEdit(null);showToast("✅ 血糖記錄已更新");}
+    else showToast("❌ 更新失敗："+(r?.error||"請檢查網路"));
+  };
+  const del=async(id)=>{
+    if(!window.confirm("確定刪除這筆血糖記錄？"))return;
+    const r=await api.deleteRow("daily_glucose",id);
+    if(r?.success){setGlucoseHistory(prev=>prev.filter(g=>g.id!==id));showToast("✅ 已刪除");}
+    else showToast("❌ 刪除失敗："+(r?.error||"請檢查網路"));
+  };
+  return(
+    <div>
+      <RecListShell title="近期血糖記錄" rows={rows} onEdit={setEdit} onDelete={del} render={r=>{
+        const v=parseFloat(r.value_mgdl);
+        const col=v>=126?C.red:v>=100?C.amber:C.green;
+        return(<>
+          <div>
+            <div style={ST.S30}>{fmtDateFull(r.date)} {r.time||""}</div>
+            <div style={ST.S5}>{r.source==="醫院"?"🏥":"🏠"} {r.timePoint||""}{r.note?" · "+r.note:""}</div>
+          </div>
+          <div style={{fontSize:16,fontWeight:700,color:col}}>{isNaN(v)?"—":v}<span style={{fontSize:10,color:C.textMuted,fontWeight:400}}> mg/dL</span></div>
+        </>);
+      }}/>
+      {edit&&(
+        <div className="overlay">
+          <div className="overlay-sheet">
+            <div style={{fontSize:15,fontWeight:700,marginBottom:12}}>✏️ 編輯血糖記錄</div>
+            <DateField value={normalizeDate(edit.date)} onChange={d=>setEdit(v=>({...v,date:d}))} label="日期（可修改）"/>
+            <div style={ST.S4}>
+              <div className="field-label">時間點</div>
+              <div className="grid-3">
+                {["空腹","飯後2hr","睡前"].map(tp=>(
+                  <div key={tp} className={`time-btn ${edit.timePoint===tp?"selected":""}`} onClick={()=>setEdit(v=>({...v,timePoint:tp}))}>{tp}</div>
+                ))}
+              </div>
+            </div>
+            <div style={ST.S4}>
+              <div className="field-label">血糖值（mg/dL）</div>
+              <input className="input-field" type="number" step="0.1" value={edit.value_mgdl??""}
+                onChange={e=>{const x=e.target.value;setEdit(v=>({...v,value_mgdl:x}));}}/>
+            </div>
+            <div className="grid-2" style={ST.S4}>
+              {["日常","醫院"].map(s=>(
+                <div key={s} className={`time-btn ${edit.source===s?"selected":""}`} onClick={()=>setEdit(v=>({...v,source:s}))}>
+                  {s==="日常"?"🏠 日常":"🏥 醫院"}
+                </div>
+              ))}
+            </div>
+            <div style={ST.S12}>
+              <div className="field-label">備註</div>
+              <input className="input-field" value={edit.note||""} onChange={e=>{const x=e.target.value;setEdit(v=>({...v,note:x}));}}/>
+            </div>
+            <div style={ST.S21}>
+              <button className="btn-secondary" style={ST.S2} onClick={()=>setEdit(null)}>取消</button>
+              <button className="btn-primary" style={ST.S10} onClick={save}>💾 儲存更新</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const WeightListSection=({weightHistory,setWeightHistory,showToast})=>{
+  const [edit,setEdit]=React.useState(null);
+  const rows=[...(weightHistory||[])].sort((a,b)=>normalizeDate(b.date).localeCompare(normalizeDate(a.date))).slice(0,10);
+  const save=async()=>{
+    const v=parseFloat(edit.value_kg);
+    if(isNaN(v)||v<=0){showToast("⚠️ 請輸入正確體重");return;}
+    const rec={...edit,date:normalizeDate(edit.date),value_kg:v};
+    const r=await api.post("update","daily_weight",rec);
+    if(r?.success){setWeightHistory(prev=>prev.map(w=>w.id===rec.id?rec:w));setEdit(null);showToast("✅ 體重記錄已更新");}
+    else showToast("❌ 更新失敗："+(r?.error||"請檢查網路"));
+  };
+  const del=async(id)=>{
+    if(!window.confirm("確定刪除這筆體重記錄？"))return;
+    const r=await api.deleteRow("daily_weight",id);
+    if(r?.success){setWeightHistory(prev=>prev.filter(w=>w.id!==id));showToast("✅ 已刪除");}
+    else showToast("❌ 刪除失敗："+(r?.error||"請檢查網路"));
+  };
+  return(
+    <div>
+      <RecListShell title="近期體重記錄" rows={rows} onEdit={setEdit} onDelete={del} render={r=>(<>
+        <div style={ST.S30}>{fmtDateFull(r.date)}</div>
+        <div style={{fontSize:16,fontWeight:700,color:C.text}}>{r.value_kg||r.value||"—"}<span style={{fontSize:10,color:C.textMuted,fontWeight:400}}> kg</span></div>
+      </>)}/>
+      {edit&&(
+        <div className="overlay">
+          <div className="overlay-sheet">
+            <div style={{fontSize:15,fontWeight:700,marginBottom:12}}>✏️ 編輯體重記錄</div>
+            <DateField value={normalizeDate(edit.date)} onChange={d=>setEdit(v=>({...v,date:d}))} label="日期（可修改）"/>
+            <div style={ST.S12}>
+              <div className="field-label">體重 (kg)</div>
+              <input className="input-field" type="number" step="0.1" value={edit.value_kg??edit.value??""}
+                onChange={e=>{const x=e.target.value;setEdit(v=>({...v,value_kg:x}));}}/>
+            </div>
+            <div style={ST.S21}>
+              <button className="btn-secondary" style={ST.S2} onClick={()=>setEdit(null)}>取消</button>
+              <button className="btn-primary" style={ST.S10} onClick={save}>💾 儲存更新</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ★ v4.79 由JSX內IIFE抽出為獨立元件（IIFE內的hooks會導致React #310 hooks數量不一致）
 const MealRecordSection=({showToast})=>{
                   const [copied,setCopied]=React.useState(false);
@@ -1903,6 +2040,22 @@ const RefillCard=({showToast})=>{
   });
   const [editing,setEditing]=React.useState(false);
   const save=(next)=>{setCfg(next);LS.set("hj_medrefill",next);};
+  // ★ v4.96 保留前兩次拿藥日期：進入編輯時拍快照，改「上次拿藥日期」時舊值推入 history（最多2筆，同次編輯重複修改不會連推）
+  const snap=React.useRef(null);
+  const hist=Array.isArray(cfg.history)?cfg.history.filter(Boolean):[];
+  const startEdit=()=>{snap.current={last:cfg.last,history:hist};setEditing(true);};
+  const setLast=(v)=>{
+    const sn=snap.current||{last:cfg.last,history:hist};
+    const h=(sn.last&&v!==sn.last)?[sn.last,...sn.history.filter(d=>d!==sn.last&&d!==v)].slice(0,2):sn.history;
+    save({...cfg,last:v,history:h});
+  };
+  const setHist=(i,v)=>{
+    const h=[hist[0]||"",hist[1]||""];h[i]=v;
+    const clean=h.filter(Boolean).sort((a,b)=>b.localeCompare(a)).slice(0,2);
+    if(snap.current)snap.current={...snap.current,history:clean};
+    save({...cfg,history:clean});
+  };
+  const gap=(a,b)=>{const d=Math.round((new Date(a)-new Date(b))/86400000);return isNaN(d)?null:d;};
 
   if(editing||!cfg.last){
     return(
@@ -1913,7 +2066,18 @@ const RefillCard=({showToast})=>{
           onBlur={e=>save({...cfg,name:e.target.value.trim()||"慢性病藥"})}/>
         <div className="field-label">上次拿藥日期</div>
         <input className="input-field" type="date" defaultValue={cfg.last} style={ST.S7}
-          onBlur={e=>{ if(e.target.value) save({...cfg,last:e.target.value}); }}/>
+          onBlur={e=>{ if(e.target.value&&e.target.value!==cfg.last) setLast(e.target.value); }}/>
+        <button className="btn-sm" style={{width:"100%",padding:"8px",marginBottom:10,color:C.green}}
+          onClick={()=>{setLast(today());showToast&&showToast("✅ 已記錄今天拿藥，舊日期存為前次");setEditing(false);}}>
+          ✅ 今天已拿藥（舊日期自動存為前次）
+        </button>
+        <div className="field-label">前次／前前次拿藥日期（可補填，用來驗證週期）</div>
+        <div style={{...ST.S24,marginBottom:10}}>
+          <input key={"h0"+(hist[0]||"")} className="input-field" type="date" defaultValue={hist[0]||""} style={ST.S2}
+            onBlur={e=>{ if(e.target.value!==(hist[0]||"")) setHist(0,e.target.value); }}/>
+          <input key={"h1"+(hist[1]||"")} className="input-field" type="date" defaultValue={hist[1]||""} style={ST.S2}
+            onBlur={e=>{ if(e.target.value!==(hist[1]||"")) setHist(1,e.target.value); }}/>
+        </div>
         <div className="field-label">週期（天）</div>
         <input className="input-field" type="number" defaultValue={cfg.days} style={ST.S4}
           onBlur={e=>save({...cfg,days:parseInt(e.target.value)||90})}/>
@@ -1925,7 +2089,7 @@ const RefillCard=({showToast})=>{
             }}>完成</button>
           {cfg.last&&(
             <button className="btn-sm" style={{flex:1,padding:"10px",color:C.red}}
-              onClick={()=>{LS.remove("hj_medrefill");setCfg({last:"",days:90,name:"高血壓藥"});setEditing(false);}}>
+              onClick={()=>{LS.remove("hj_medrefill");setCfg({last:"",days:90,name:"高血壓藥",history:[]});setEditing(false);}}>
               刪除
             </button>
           )}
@@ -1943,13 +2107,27 @@ const RefillCard=({showToast})=>{
   return(
     <div className="card" style={{marginBottom:12,padding:"12px 14px",cursor:"pointer",
       border:"1px solid "+col+((over||urgent)?"":"44")}}
-      onClick={()=>setEditing(true)}>
+      onClick={startEdit}>
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
         <div style={ST.S2}>
           <div style={ST.S13}>💊 {cfg.name}</div>
           <div style={{fontSize:11,color:C.textMuted,marginTop:3}}>
             下次：{nextStr} · 每{cfg.days}天 · 點此更新日期
           </div>
+          {hist.length>0&&(
+            <div style={{fontSize:10,color:C.textMuted,marginTop:3,lineHeight:1.6}}>
+              {hist.map((d,i)=>{
+                const g=gap(i===0?cfg.last:hist[i-1],d);
+                const off=g!=null&&cfg.days?g-cfg.days:null;
+                return(
+                  <div key={i}>
+                    {i===0?"前次":"前前次"}：{d}
+                    {g!=null&&<span> · 間隔 {g} 天{off!=null&&off!==0&&<span style={{color:Math.abs(off)>7?C.amber:C.textMuted}}>（{off>0?"+":""}{off}）</span>}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
         <div style={ST.S31}>
           <div style={{fontSize:20,fontWeight:800,color:col,lineHeight:1.1}}>
@@ -2404,11 +2582,19 @@ const ST = {
 };
 
 // ★ v4.95 可收合區塊：標題列常駐（可帶徽章），內容預設收合，開合狀態記在本機
-const Fold=({id,title,sub,badge,badgeColor,children})=>{
-  const [open,setOpen]=React.useState(()=>LS.get("hj_fold_"+id,"0")==="1");
+// ★ v4.96 autoSig：內容簽章（如警報標題組合）與上次收合時不同 → 自動展開；收合時記下簽章
+const Fold=({id,title,sub,badge,badgeColor,autoSig,children})=>{
+  const [open,setOpen]=React.useState(()=>{
+    if(LS.get("hj_fold_"+id,"0")==="1")return true;
+    return !!autoSig&&autoSig!==LS.get("hj_fold_"+id+"_sig","");
+  });
+  // 資料是背景載入的：簽章晚到或改變時再判斷一次
+  React.useEffect(()=>{
+    if(autoSig&&autoSig!==LS.get("hj_fold_"+id+"_sig",""))setOpen(true);
+  },[autoSig,id]);
   return(
     <div style={{marginBottom:open?4:8}}>
-      <div onClick={()=>{const n=!open;setOpen(n);LS.set("hj_fold_"+id,n?"1":"0");}}
+      <div onClick={()=>{const n=!open;setOpen(n);LS.set("hj_fold_"+id,n?"1":"0");if(!n&&autoSig)LS.set("hj_fold_"+id+"_sig",autoSig);}}
         style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,cursor:"pointer",
           background:C.bgCard,border:`1px solid ${open?C.borderBright:C.border}`,borderRadius:12,
           padding:"11px 14px",marginBottom:open?8:0}}>
@@ -2989,7 +3175,8 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
           })()}
         </div>
       </div>
-      <Fold id="alert" title="🚨 健康警報與提醒" badge={hjAlerts.length>0?`${hjAlerts.length} 則`:""} badgeColor={C.amber}>
+      <Fold id="alert" title="🚨 健康警報與提醒" badge={hjAlerts.length>0?`${hjAlerts.length} 則`:""} badgeColor={C.amber}
+        autoSig={hjAlerts.map(a=>a.title).sort().join("|")}>
       {/* 健康警報（階段四自動標記）*/}
       {<SleepAdviceSection detectHealthAlerts={detectHealthAlerts}/>}
 
@@ -4153,18 +4340,39 @@ const MealTab=({hj})=>{ const{bpHistory,latestLab,setTab,showToast}=hj;
   };
 
 // ═══ RecordTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
-const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,latestLab,deleteBP,editBPRecord,editSleepRecord,emptySleepForm,glucoseForm,hospitalList,imagingForm,imagingPhotoRef,imagingPhotos,recordTab,saveBP,saveGlucose,saveImaging,saveWeight,setBpForm,setEditBPRecord,setEditSleepRecord,setGlucoseForm,setImagingForm,setImagingPhotos,setRecordTab,setShowSleepPaste,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setWeightForm,showSleepPaste,showToast,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,updateBP,weightForm,weightHistory}=hj;
-    const SUBS=[{key:"history",label:"📂歷史"},{key:"glucose",label:"🩸血糖"},{key:"bp",label:"💓血壓"},{key:"weight",label:"⚖️體重"},{key:"lab",label:"📋抽血"},{key:"imaging",label:"🔬影像"},{key:"meal",label:"🍱飲食"},{key:"exercise",label:"🏃運動"},{key:"sleep",label:"😴睡眠"}];
+const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucoseHistory,setWeightHistory,latestLab,deleteBP,editBPRecord,editSleepRecord,emptySleepForm,glucoseForm,hospitalList,imagingForm,imagingPhotoRef,imagingPhotos,recordTab,saveBP,saveGlucose,saveImaging,saveWeight,setBpForm,setEditBPRecord,setEditSleepRecord,setGlucoseForm,setImagingForm,setImagingPhotos,setRecordTab,setShowSleepPaste,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setWeightForm,showSleepPaste,showToast,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,updateBP,weightForm,weightHistory}=hj;
+    // ★ v4.96 記錄頁分層：上排每日常用（大）、下排偶爾用（小）、歷史移右上角
+    const SUB_TOP=[{key:"bp",icon:"💓",label:"血壓"},{key:"glucose",icon:"🩸",label:"血糖"},{key:"weight",icon:"⚖️",label:"體重"},{key:"sleep",icon:"😴",label:"睡眠"}];
+    const SUB_LOW=[{key:"lab",icon:"📋",label:"抽血"},{key:"imaging",icon:"🔬",label:"影像"},{key:"meal",icon:"🍱",label:"飲食"},{key:"exercise",icon:"🏃",label:"運動"}];
+    const tStr=today();
+    const doneToday={
+      bp:(bpHistory||[]).some(r=>normalizeDate(r.date)===tStr),
+      glucose:(glucoseHistory||[]).some(r=>normalizeDate(r.date)===tStr),
+      weight:(weightHistory||[]).some(r=>normalizeDate(r.date)===tStr),
+    };
+    const subBtn=(on)=>({borderRadius:12,border:`1px solid ${on?C.green:C.border}`,background:on?"rgba(46,204,138,0.15)":C.bg,
+      color:on?C.green:C.textMuted,cursor:"pointer",fontFamily:"'Noto Sans TC',sans-serif",textAlign:"center",width:"100%"});
     return(
       <div className="fade-in" style={ST.S8}>
-        <div className="section-header">📝 記錄</div>
-        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6,marginBottom:16}}>
-          {SUBS.map(t=>(
-            <button key={t.key} onClick={()=>setRecordTab(t.key)}
-              style={{padding:"9px 4px",borderRadius:10,border:`1px solid ${recordTab===t.key?C.green:C.border}`,background:recordTab===t.key?"rgba(46,204,138,0.15)":C.bg,color:recordTab===t.key?C.green:C.textMuted,fontSize:12,cursor:"pointer",fontFamily:"'Noto Sans TC',sans-serif",textAlign:"center",width:"100%"}}>
-              {t.label}
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16}}>
+          <div className="section-header" style={ST.S33}>📝 記錄</div>
+          <button className={`btn-sm ${recordTab==="history"?"active":""}`} onClick={()=>setRecordTab("history")}>📂 歷史</button>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,marginBottom:8}}>
+          {SUB_TOP.map(t=>{const on=recordTab===t.key;return(
+            <button key={t.key} onClick={()=>setRecordTab(t.key)} style={{...subBtn(on),padding:"12px 2px 10px",position:"relative"}}>
+              <div style={{fontSize:24,lineHeight:1.1}}>{t.icon}</div>
+              <div style={{fontSize:13,fontWeight:700,marginTop:4,color:on?C.green:C.text}}>{t.label}</div>
+              {doneToday[t.key]&&<div style={{fontSize:9,color:C.green,marginTop:2}}>✓ 今日</div>}
             </button>
-          ))}
+          );})}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6,marginBottom:16}}>
+          {SUB_LOW.map(t=>{const on=recordTab===t.key;return(
+            <button key={t.key} onClick={()=>setRecordTab(t.key)} style={{...subBtn(on),padding:"6px 2px",fontSize:11}}>
+              {t.icon} {t.label}
+            </button>
+          );})}
         </div>
 
         {recordTab==="history"&&(
@@ -4213,6 +4421,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,latestLab,deleteBP,editB
             <button className="btn-primary" onClick={saveGlucose}>儲存</button>
           </div>
         )}
+        {recordTab==="glucose"&&<GlucoseListSection glucoseHistory={glucoseHistory} setGlucoseHistory={setGlucoseHistory} showToast={showToast}/>}
 
         {recordTab==="bp"&&<BPRecordSection bpForm={bpForm} bpHistory={bpHistory} deleteBP={deleteBP} editBPRecord={editBPRecord} saveBP={saveBP} setBpForm={setBpForm} setEditBPRecord={setEditBPRecord} updateBP={updateBP}/>}
 
@@ -4265,13 +4474,14 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,latestLab,deleteBP,editB
             <DateField value={weightForm.date} onChange={d=>setWeightForm(f=>({...f,date:d}))}/>
             <div style={ST.S12}>
               <div className="field-label">體重 (kg)</div>
-              <input className="input-field" type="number" step="0.1" placeholder="例：75.2" value={weightForm.value} onChange={e=>setWeightForm({value:e.target.value})}/>
+              <input className="input-field" type="number" step="0.1" placeholder="例：75.2" value={weightForm.value} onChange={e=>{const v=e.target.value;setWeightForm(f=>({...f,value:v}));}}/>
             </div>
             <div style={{background:C.bg,borderRadius:10,padding:10,marginBottom:14,fontSize:12,color:C.textMuted}}>💡 建議每天早上空腹量測</div>
             <button className="btn-primary" onClick={saveWeight}>儲存</button>
           </div>
           );
         })()}
+        {recordTab==="weight"&&<WeightListSection weightHistory={weightHistory} setWeightHistory={setWeightHistory} showToast={showToast}/>}
 
         {recordTab==="lab"&&<LabReportTab hj={hj}/>}
 
@@ -6333,6 +6543,8 @@ const SettingTab=({hj})=>{ const{apiKey,bpHistory,exerciseLog,glucoseHistory,hos
       <div className="fade-in" style={ST.S8}>
         <div className="section-header">⚙️ 設定</div>
 
+        {/* ★ v4.96 設定頁分組：四組可收合（開合狀態存 hj_fold_set_*） */}
+        <Fold id="set_key" title="🔑 帳號與金鑰" sub="Gemini・Cloudinary" badge={saved?"✅":"⚠️ 未設金鑰"} badgeColor={saved?C.green:C.amber}>
         {/* API Key */}
         <div className="card">
           <div className="card-title">Gemini API 金鑰</div>
@@ -6407,59 +6619,6 @@ const SettingTab=({hj})=>{ const{apiKey,bpHistory,exerciseLog,glucoseHistory,hos
           )}
         </div>
 
-        {/* 醫院管理 */}
-        <div className="card">
-          <div className="card-title">醫院清單管理</div>
-          <div style={ST.S4}>
-            {hospitalList.map((h,i)=>(
-              <div key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
-                <span style={{fontSize:14}}>{h}</span>
-                <button style={{background:"transparent",border:"none",color:C.red,cursor:"pointer",fontSize:18,padding:"0 4px"}}
-                  onClick={()=>{
-                    const updated=hospitalList.filter((_,idx)=>idx!==i);
-                    setHospitalList(updated);
-                    LS.set("hj_hospitals",updated);
-                    api.saveSetting("hospitals", updated);
-                    showToast("🗑️ 已刪除並同步");
-                  }}>×</button>
-              </div>
-            ))}
-          </div>
-          <div style={ST.S24}>
-            <input className="input-field" placeholder="新增醫院名稱" value={newHospital}
-              onChange={e=>setNewHospital(e.target.value)} style={ST.S2}/>
-            <button className="btn-secondary" onClick={()=>{
-              if(!newHospital.trim())return;
-              const updated=[...hospitalList,newHospital.trim()];
-              setHospitalList(updated);
-              LS.set("hj_hospitals",updated);
-              api.saveSetting("hospitals", updated);
-              setNewHospital("");
-              showToast("✅ 醫院已新增並同步");
-            }}>新增</button>
-          </div>
-        </div>
-
-        {/* 健康背景 */}
-        <div className="card">
-          <div className="card-title">健康背景（AI分析用）</div>
-          {[
-            {label:"年齡",val:"55歲"},
-            {label:"性別",val:"男性"},
-            {label:"家族史",val:"父親 T2D（第二型糖尿病）"},
-            {label:"工作地點",val:"越南"},
-            {label:"血糖機",val:"Accu-Chek Guide（mmol/L）"},
-            {label:"血壓計",val:"OMRON Connect"},
-            {label:"體重計",val:"小米體重計"},
-          ].map(item=>(
-            <div key={item.label} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
-              <span style={ST.S34}>{item.label}</span>
-              <span style={{fontSize:13,color:C.text,textAlign:"right",flex:1,marginLeft:12}}>{item.val}</span>
-            </div>
-          ))}
-          <div style={{fontSize:11,color:C.textMuted,marginTop:10}}>以上背景已自動帶入每次AI分析</div>
-        </div>
-
         {/* Cloudinary 照片上傳設定 */}
         <div className="card">
           <div className="card-title">📷 照片上傳設定（Cloudinary）</div>
@@ -6499,44 +6658,8 @@ const SettingTab=({hj})=>{ const{apiKey,bpHistory,exerciseLog,glucoseHistory,hos
           )}
         </div>
 
-        {/* 藥物提醒設定 */}
-        <div className="card">
-          <div className="card-title">💊 藥物提醒</div>
-          <div style={ST.S28}>
-            依你的用藥時間設定提醒，使用手機瀏覽器通知（需允許通知權限）
-          </div>
-          {[
-            {name:"平脂 Zulitor + 保栓通 Plavix",time:"21:00",freq:"每天",color:C.green},
-            {name:"舒脈康 Sevikar 5/40mg",time:"21:00",freq:"2天1次",color:C.blue},
-            {name:"ORIHIRO DHA+EPA",time:"19:30",freq:"每天（晚餐後）",color:C.amber},
-            {name:"EX NEO 力卡維他命",time:"08:00",freq:"每天（早餐後）",color:C.purple},
-          ].map(med=>(
-            <div key={med.name} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
-              <div>
-                <div style={ST.S30}>{med.name}</div>
-                <div style={ST.S18}>{med.time} · {med.freq}</div>
-              </div>
-              <button onClick={()=>{
-                if(!("Notification" in window)){showToast("⚠️ 此瀏覽器不支援通知");return;}
-                Notification.requestPermission().then(p=>{
-                  if(p==="granted"){
-                    showToast(`✅ ${med.name} 提醒已設定（${med.time}）`);
-                  }else{
-                    showToast("⚠️ 請在瀏覽器設定中允許通知權限");
-                  }
-                });
-              }}
-                style={{padding:"5px 12px",borderRadius:8,fontSize:11,cursor:"pointer",
-                  background:`rgba(46,204,138,0.1)`,border:`1px solid ${med.color}66`,
-                  color:med.color,fontFamily:"'Noto Sans TC',sans-serif"}}>
-                🔔 設定提醒
-              </button>
-            </div>
-          ))}
-          <div style={{fontSize:10,color:C.textMuted,marginTop:8,lineHeight:1.6}}>
-            ⚠️ 網頁通知需在手機加到主畫面（PWA）才能背景運作，或使用手機內建鬧鐘作為替代。
-          </div>
-        </div>
+        </Fold>
+        <Fold id="set_data" title="💾 資料與備份" sub="摘要・同步・匯出・醫院・背景">
         {/* 健康摘要匯出 */}
         <div className="card">
           <div className="card-title">📄 健康摘要報告</div>
@@ -6659,6 +6782,99 @@ table{width:100%;border-collapse:collapse}th{background:#f0f7f3;padding:8px 12px
           </button>
         </div>
 
+        {/* 醫院管理 */}
+        <div className="card">
+          <div className="card-title">醫院清單管理</div>
+          <div style={ST.S4}>
+            {hospitalList.map((h,i)=>(
+              <div key={i} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
+                <span style={{fontSize:14}}>{h}</span>
+                <button style={{background:"transparent",border:"none",color:C.red,cursor:"pointer",fontSize:18,padding:"0 4px"}}
+                  onClick={()=>{
+                    const updated=hospitalList.filter((_,idx)=>idx!==i);
+                    setHospitalList(updated);
+                    LS.set("hj_hospitals",updated);
+                    api.saveSetting("hospitals", updated);
+                    showToast("🗑️ 已刪除並同步");
+                  }}>×</button>
+              </div>
+            ))}
+          </div>
+          <div style={ST.S24}>
+            <input className="input-field" placeholder="新增醫院名稱" value={newHospital}
+              onChange={e=>setNewHospital(e.target.value)} style={ST.S2}/>
+            <button className="btn-secondary" onClick={()=>{
+              if(!newHospital.trim())return;
+              const updated=[...hospitalList,newHospital.trim()];
+              setHospitalList(updated);
+              LS.set("hj_hospitals",updated);
+              api.saveSetting("hospitals", updated);
+              setNewHospital("");
+              showToast("✅ 醫院已新增並同步");
+            }}>新增</button>
+          </div>
+        </div>
+
+        {/* 健康背景 */}
+        <div className="card">
+          <div className="card-title">健康背景（AI分析用）</div>
+          {[
+            {label:"年齡",val:"55歲"},
+            {label:"性別",val:"男性"},
+            {label:"家族史",val:"父親 T2D（第二型糖尿病）"},
+            {label:"工作地點",val:"越南"},
+            {label:"血糖機",val:"Accu-Chek Guide（mmol/L）"},
+            {label:"血壓計",val:"OMRON Connect"},
+            {label:"體重計",val:"小米體重計"},
+          ].map(item=>(
+            <div key={item.label} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
+              <span style={ST.S34}>{item.label}</span>
+              <span style={{fontSize:13,color:C.text,textAlign:"right",flex:1,marginLeft:12}}>{item.val}</span>
+            </div>
+          ))}
+          <div style={{fontSize:11,color:C.textMuted,marginTop:10}}>以上背景已自動帶入每次AI分析</div>
+        </div>
+
+        </Fold>
+        <Fold id="set_rem" title="🔔 提醒" sub="藥物・到期通知" badge={localStorage.getItem("hj_notify")?"通知已開":""} badgeColor={C.green}>
+        {/* 藥物提醒設定 */}
+        <div className="card">
+          <div className="card-title">💊 藥物提醒</div>
+          <div style={ST.S28}>
+            依你的用藥時間設定提醒，使用手機瀏覽器通知（需允許通知權限）
+          </div>
+          {[
+            {name:"平脂 Zulitor + 保栓通 Plavix",time:"21:00",freq:"每天",color:C.green},
+            {name:"舒脈康 Sevikar 5/40mg",time:"21:00",freq:"2天1次",color:C.blue},
+            {name:"ORIHIRO DHA+EPA",time:"19:30",freq:"每天（晚餐後）",color:C.amber},
+            {name:"EX NEO 力卡維他命",time:"08:00",freq:"每天（早餐後）",color:C.purple},
+          ].map(med=>(
+            <div key={med.name} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
+              <div>
+                <div style={ST.S30}>{med.name}</div>
+                <div style={ST.S18}>{med.time} · {med.freq}</div>
+              </div>
+              <button onClick={()=>{
+                if(!("Notification" in window)){showToast("⚠️ 此瀏覽器不支援通知");return;}
+                Notification.requestPermission().then(p=>{
+                  if(p==="granted"){
+                    showToast(`✅ ${med.name} 提醒已設定（${med.time}）`);
+                  }else{
+                    showToast("⚠️ 請在瀏覽器設定中允許通知權限");
+                  }
+                });
+              }}
+                style={{padding:"5px 12px",borderRadius:8,fontSize:11,cursor:"pointer",
+                  background:`rgba(46,204,138,0.1)`,border:`1px solid ${med.color}66`,
+                  color:med.color,fontFamily:"'Noto Sans TC',sans-serif"}}>
+                🔔 設定提醒
+              </button>
+            </div>
+          ))}
+          <div style={{fontSize:10,color:C.textMuted,marginTop:8,lineHeight:1.6}}>
+            ⚠️ 網頁通知需在手機加到主畫面（PWA）才能背景運作，或使用手機內建鬧鐘作為替代。
+          </div>
+        </div>
         {/* ★ v4.70 瀏覽器通知 */}
         <div className="card">
           <div className="card-title">🔔 到期通知</div>
@@ -6687,6 +6903,8 @@ table{width:100%;border-collapse:collapse}th{background:#f0f7f3;padding:8px 12px
           </button>
         </div>
 
+        </Fold>
+        <Fold id="set_tool" title="🛠️ 維護工具" sub={"版本 "+VERSION}>
         {/* 維護工具 */}
         <div className="card">
           <div className="card-title">維護工具</div>
@@ -6780,6 +6998,7 @@ table{width:100%;border-collapse:collapse}th{background:#f0f7f3;padding:8px 12px
             </div>
           ))}
         </div>
+        </Fold>
       </div>
     );
   };
@@ -7246,7 +7465,7 @@ ${overdues.length>0?`・過期追蹤（最急迫）：${overdues[0]}`:""}
     const mgdl=toMgdl(glucoseForm.value,glucoseForm.unit);
     const now=new Date();
     const r=await api.post("append","daily_glucose",{
-      date:now.toISOString().split("T")[0],time:now.toTimeString().slice(0,5),
+      date:glucoseForm.date||today(),time:now.toTimeString().slice(0,5), // ★ v4.96 補登日期生效
       timePoint:glucoseForm.timePoint,value_mgdl:mgdl,
       value_original:glucoseForm.value,unit_original:glucoseForm.unit,
       source:glucoseForm.source,note:glucoseForm.note,
@@ -8227,7 +8446,7 @@ ${exSummary}
   ];
 
   // ★ v4.74 元件context：集中傳遞父層state/函數給模組層元件
-  const hj={addHospitalFollowups,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setHospitalList,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
+  const hj={addHospitalFollowups,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setGlucoseHistory,setHospitalList,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,setWeightHistory,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
   return(
     <>
       <style>{styles}</style>
