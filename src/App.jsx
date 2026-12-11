@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.96"; // v4.96: 記錄頁分層、設定頁四組收合、拿藥保留前兩次日期、血糖/體重可編輯、NCS入神經watch、新警報自動展開
+const VERSION = "v4.97"; // v4.97: 健檢一次匯入（JSON→抽血/影像/血壓/體重/提醒）、新增 30+ 檢驗欄位（extra_data 存放＋載入時展開）
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -381,6 +381,36 @@ const LAB_STATUS = {
   // 尿液定量
   urine_sg:   {warn:1.030,alert:1.035,unit:"",     label:"尿比重",    low:1.003},
   urine_ph:   {warn:8.0, alert:9.0,  unit:"",      label:"尿液pH",    low:4.5},
+  // ★ v4.97 新增欄位（門檻依國泰健檢參考值）
+  insulin:            {warn:24.9,alert:30,  unit:"µIU/mL",label:"空腹胰島素",  low:2.6},
+  insulin_resistance: {warn:2.7, alert:4.0, unit:"",      label:"HOMA-IR",     low:null},
+  ldl_hdl:            {warn:3.0, alert:4.0, unit:"",      label:"LDL/HDL比",   low:null},
+  lpa:                {warn:30,  alert:50,  unit:"mg/dL", label:"Lp(a)",       low:null},
+  hs_crp:             {warn:0.1, alert:0.3, unit:"mg/dL", label:"hs-CRP",      low:null},
+  homocysteine:       {warn:15,  alert:30,  unit:"µmol/L",label:"同半胱胺酸",  low:null},
+  ck_mb:              {warn:6.3, alert:10,  unit:"ng/mL", label:"CK-MB",       low:0.6},
+  vitamin_d3:         {warn:30,  alert:20,  unit:"ng/mL", label:"維生素D",     low:null, reverse:true},
+  vit_b12:            {warn:771, alert:1500,unit:"pg/mL", label:"維生素B12",   low:197},
+  folate:             {warn:32.2,alert:40,  unit:"ng/mL", label:"葉酸",        low:4.5},
+  urine_malb:         {warn:20,  alert:200, unit:"mg/L",  label:"尿微量白蛋白",low:null},
+  uacr:               {warn:30,  alert:300, unit:"mg/g",  label:"UACR",        low:null},
+  ca199:              {warn:27,  alert:37,  unit:"U/mL",  label:"CA19-9",      low:null},
+  cyfra:              {warn:2.37,alert:3.3, unit:"ng/mL", label:"CYFRA 21-1",  low:null},
+  free_psa:           {warn:null,alert:null,unit:"ng/mL", label:"Free PSA",    low:null},
+  fpsa_ratio:         {warn:25,  alert:15,  unit:"%",     label:"Free/Total PSA",low:null, reverse:true},
+  ebv_vca_iga:        {warn:0.8, alert:0.8, unit:"",      label:"EB病毒VCA IgA",low:null},
+  testosterone:       {warn:7.4, alert:10,  unit:"ng/mL", label:"睪固酮",      low:1.93},
+  ige:                {warn:100, alert:200, unit:"IU/mL", label:"Total IgE",   low:null},
+  bapwv_r:            {warn:1400,alert:1600,unit:"cm/s",  label:"右baPWV",     low:null},
+  bapwv_l:            {warn:1400,alert:1600,unit:"cm/s",  label:"左baPWV",     low:null},
+  abi_r:              {warn:1.4, alert:1.5, unit:"",      label:"右ABI",       low:1.0},
+  abi_l:              {warn:1.4, alert:1.5, unit:"",      label:"左ABI",       low:1.0},
+  smi_dxa:            {warn:7.0, alert:6.0, unit:"kg/m²", label:"四肢肌肉質量(DXA)",low:null, reverse:true},
+  smi_bia:            {warn:7.0, alert:6.0, unit:"kg/m²", label:"四肢肌肉質量(BIA)",low:null, reverse:true},
+  dxa_fat_pct:        {warn:23,  alert:28,  unit:"%",     label:"體脂率(DXA)", low:null},
+  android_gynoid:     {warn:1.0, alert:1.5, unit:"",      label:"雄/雌脂肪比", low:null},
+  visceral_fat_area:  {warn:100, alert:150, unit:"cm²",   label:"內臟脂肪面積",low:null},
+  whr:                {warn:0.90,alert:1.0, unit:"",      label:"腰臀比",      low:null},
 };
 
 // 定性欄位：0=陰性=正常，1=陽性=異常
@@ -544,6 +574,15 @@ const ALL_TRACK_ITEMS = [
   {key:"cl",label:"氯 Cl"},
   {key:"mg",label:"鎂 Mg"},
   {key:"ca",label:"鈣 Ca"},
+  // ★ v4.97
+  {key:"insulin_resistance",label:"HOMA-IR"},
+  {key:"vitamin_d3",label:"維生素D"},
+  {key:"vit_b12",label:"維生素B12"},
+  {key:"homocysteine",label:"同半胱胺酸"},
+  {key:"uacr",label:"UACR"},
+  {key:"bapwv_r",label:"右baPWV"},
+  {key:"smi_dxa",label:"肌肉質量(DXA)"},
+  {key:"ebv_vca_iga",label:"EB病毒IgA"},
 ];
 
 // 影像檢查類型
@@ -2282,6 +2321,44 @@ const LAB_DISPLAY = [
       {key:"urine_urobilinogen",label:"尿膽素原",unit:"",group:"尿液分析"},
       {key:"urine_blood",label:"尿潛血",unit:"",group:"尿液分析"},
       {key:"urine_leukocyte",label:"尿白血球",unit:"",group:"尿液分析"},
+      // ★ v4.97 新增欄位
+      {key:"insulin",label:"空腹胰島素",unit:"µIU/mL",group:"血糖"},
+      {key:"insulin_resistance",label:"HOMA-IR",unit:"",group:"血糖"},
+      {key:"ldl_hdl",label:"LDL/HDL比",unit:"",group:"血脂"},
+      {key:"lpa",label:"Lp(a)",unit:"mg/dL",group:"血脂"},
+      {key:"hs_crp",label:"hs-CRP",unit:"mg/dL",group:"心血管"},
+      {key:"homocysteine",label:"同半胱胺酸",unit:"µmol/L",group:"心血管"},
+      {key:"ck_mb",label:"CK-MB",unit:"ng/mL",group:"心血管"},
+      {key:"bapwv_r",label:"右 baPWV",unit:"cm/s",group:"心血管"},
+      {key:"bapwv_l",label:"左 baPWV",unit:"cm/s",group:"心血管"},
+      {key:"abi_r",label:"右 ABI",unit:"",group:"心血管"},
+      {key:"abi_l",label:"左 ABI",unit:"",group:"心血管"},
+      {key:"urine_malb",label:"尿微量白蛋白",unit:"mg/L",group:"腎功能"},
+      {key:"uacr",label:"UACR 白蛋白/肌酸酐",unit:"mg/g",group:"腎功能"},
+      {key:"ne_pct",label:"嗜中性球%",unit:"%",group:"白血球分類"},
+      {key:"ly_pct",label:"淋巴球%",unit:"%",group:"白血球分類"},
+      {key:"mo_pct",label:"單核球%",unit:"%",group:"白血球分類"},
+      {key:"eo_pct",label:"嗜酸性球%",unit:"%",group:"白血球分類"},
+      {key:"ba_pct",label:"嗜鹼性球%",unit:"%",group:"白血球分類"},
+      {key:"vitamin_d3",label:"維生素D (25-OH)",unit:"ng/mL",group:"營養素"},
+      {key:"vit_b12",label:"維生素B12",unit:"pg/mL",group:"營養素"},
+      {key:"folate",label:"葉酸",unit:"ng/mL",group:"營養素"},
+      {key:"ca199",label:"CA19-9",unit:"U/mL",group:"腫瘤標記"},
+      {key:"cyfra",label:"CYFRA 21-1",unit:"ng/mL",group:"腫瘤標記"},
+      {key:"free_psa",label:"Free PSA",unit:"ng/mL",group:"腫瘤標記"},
+      {key:"fpsa_ratio",label:"Free/Total PSA",unit:"%",group:"腫瘤標記"},
+      {key:"ebv_vca_iga",label:"EB病毒 VCA IgA",unit:"",group:"腫瘤標記"},
+      {key:"hbsag",label:"HBsAg",unit:"",group:"病毒篩檢"},
+      {key:"anti_hcv",label:"Anti-HCV",unit:"",group:"病毒篩檢"},
+      {key:"ana",label:"ANA 抗核抗體",unit:"",group:"免疫"},
+      {key:"ige",label:"Total IgE",unit:"IU/mL",group:"免疫"},
+      {key:"testosterone",label:"睪固酮",unit:"ng/mL",group:"荷爾蒙"},
+      {key:"dxa_fat_pct",label:"體脂率(DXA)",unit:"%",group:"體組成"},
+      {key:"android_gynoid",label:"雄/雌脂肪比",unit:"",group:"體組成"},
+      {key:"smi_dxa",label:"四肢肌肉質量(DXA)",unit:"kg/m²",group:"體組成"},
+      {key:"smi_bia",label:"四肢肌肉質量(BIA)",unit:"kg/m²",group:"體組成"},
+      {key:"visceral_fat_area",label:"內臟脂肪面積",unit:"cm²",group:"體組成"},
+      {key:"whr",label:"腰臀比",unit:"",group:"體組成"},
     ];
 
 // ★ v4.87 自元件內外提至模組層（避免每次render重建）
@@ -2893,7 +2970,7 @@ const LabReportTab=({hj})=>{ const{apiKey,handlePhotoChange,hospitalList,labForm
           </div>
 
           {/* 未對應欄位警告（明顯紅框） */}
-          {labParsed._extraData && Object.keys(labParsed._extraData).length > 0 && (
+          {labParsed._extraData && Object.keys(labParsed._extraData).some(k=>!LAB_EXT_KEYS.has(k)) && (
             <div className="card" style={{border:`2px solid ${C.red}88`,background:"rgba(255,80,80,0.06)",marginBottom:12}}>
               <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8}}>
                 <span style={ST.S26}>🚨</span>
@@ -2902,7 +2979,7 @@ const LabReportTab=({hj})=>{ const{apiKey,handlePhotoChange,hospitalList,labForm
                   <div style={ST.S3}>App尚無對應欄位，暫存備份區但不會出現在趨勢圖</div>
                 </div>
               </div>
-              {Object.entries(labParsed._extraData).map(([k,v])=>(
+              {Object.entries(labParsed._extraData).filter(([k])=>!LAB_EXT_KEYS.has(k)).map(([k,v])=>(
                 <div key={k} style={{display:"flex",justifyContent:"space-between",alignItems:"center",
                   padding:"6px 0",borderBottom:`1px solid ${C.border}`}}>
                   <span style={{fontSize:12,color:C.red,fontWeight:600}}>{k}</span>
@@ -4013,6 +4090,9 @@ const HistoryTab=({hj})=>{ const{imagingHistory,labHistory,lightboxUrl,loadData,
                           if(!record.extra_data)return null;
                           let extras={};
                           try{extras=JSON.parse(record.extra_data);}catch(e){return null;}
+                          if(!extras||typeof extras!=="object"||Array.isArray(extras))return null;
+                          // ★ v4.97 已有正式欄位（LAB_DISPLAY）的已在上方顯示，這裡只列真正未知的
+                          extras=Object.fromEntries(Object.entries(extras).filter(([k])=>!LAB_DISPLAY_KEYS.has(k)));
                           if(Object.keys(extras).length===0)return null;
                           return(
                             <div style={{marginTop:10,padding:"10px",background:"rgba(255,179,71,0.06)",border:`1px solid ${C.amber}44`,borderRadius:8}}>
@@ -6532,6 +6612,223 @@ const ArticleCard=React.memo(({art,onSelect})=>(
   ));
 
 // ═══ SettingTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
+// ★ v4.97 新增檢驗欄位：一律存進 extra_data（GAS lab_reports 不必有這些欄位也不會遺失），載入時再展開成正式欄位
+const LAB_EXT_KEYS = new Set([
+  "ldl_hdl","lpa","homocysteine","vit_b12","folate","urine_malb","uacr",
+  "ca199","cyfra","free_psa","fpsa_ratio","ebv_vca_iga","testosterone","ige","ana",
+  "bapwv_r","bapwv_l","abi_r","abi_l","smi_dxa","smi_bia","dxa_fat_pct","android_gynoid","visceral_fat_area","whr",
+]);
+// 舊白名單有、但不確定 GAS 是否已有欄位者：頂層＋extra_data 各存一份
+const LAB_MAYBE_KEYS = new Set(["insulin","insulin_resistance","hs_crp","ck_mb","vitamin_d3","hbsag","anti_hcv","ne_pct","ly_pct","mo_pct","eo_pct","ba_pct"]);
+const LAB_DISPLAY_KEYS = new Set(LAB_DISPLAY.map(f=>f.key));
+const LAB_TOP_KEYS = new Set([...Object.keys(LAB_STATUS),...LAB_DISPLAY.map(f=>f.key)].filter(k=>!LAB_EXT_KEYS.has(k)));
+const expandLabExtra=(rows)=>{
+  if(!Array.isArray(rows))return rows;
+  return rows.map(r=>{
+    if(!r||!r.extra_data)return r;
+    let ex=r.extra_data;
+    if(typeof ex==="string"){try{ex=JSON.parse(ex);}catch(e){return r;}}
+    if(!ex||typeof ex!=="object"||Array.isArray(ex))return r;
+    const o={...r};
+    Object.keys(ex).forEach(k=>{if(o[k]===undefined||o[k]===null||o[k]==="")o[k]=ex[k];});
+    return o;
+  });
+};
+const addDaysStr=(d,n)=>{const x=new Date(d+"T00:00:00");if(isNaN(x.getTime()))return "";x.setDate(x.getDate()+n);
+  return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,"0")}-${String(x.getDate()).padStart(2,"0")}`;};
+
+// 解析＋比對既有資料 → 匯入計畫（純函數，方便測試）
+const buildCheckupPlan=(raw,{labHistory,imagingHistory,bpHistory,weightHistory,reminders})=>{
+  let j;
+  try{j=typeof raw==="string"?JSON.parse(raw):raw;}catch(e){return {error:"JSON 格式錯誤："+e.message};}
+  if(!j||typeof j!=="object"||Array.isArray(j))return {error:"內容不是健檢匯入格式"};
+  if(j.format!=="hj-checkup")return {error:"缺少 format: \"hj-checkup\"，不是健檢匯入檔"};
+  const date=normalizeDate(j.date||"");
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||addDaysStr(date,0)!==date)return {error:"日期格式錯誤（需 YYYY-MM-DD）"};
+  const hospital=String(j.hospital||"").trim();
+  if(!hospital)return {error:"缺少醫院名稱 hospital"};
+  const same=(a)=>normalizeDate(a)===date;
+  const plan={date,hospital,country:j.country||"台灣",lab:null,imaging:[],bp:null,weight:null,reminders:[]};
+  // 抽血
+  if(j.lab&&typeof j.lab==="object"&&!Array.isArray(j.lab)){
+    const vals=Object.entries(j.lab).filter(([k,v])=>v!==null&&v!==undefined&&v!=="");
+    const dup=(labHistory||[]).some(r=>r&&same(r.date)&&String(r.hospital||"").trim()===hospital);
+    plan.lab={values:Object.fromEntries(vals),count:vals.length,note:j.labNote||"",dup};
+  }
+  // 影像／檢查
+  (Array.isArray(j.imaging)?j.imaging:[]).forEach(im=>{
+    if(!im||!im.finding)return;
+    const type=IMAGING_TYPES.includes(im.type)?im.type:"其他";
+    const dup=(imagingHistory||[]).some(r=>r&&same(r.date)&&r.type===type&&String(r.finding||"").trim()===String(im.finding).trim());
+    plan.imaging.push({type,finding:String(im.finding),recommendation:im.recommendation||"",nextDate:im.nextDate||"",note:im.note||"",dup});
+  });
+  // 血壓
+  if(j.bp&&j.bp.systolic&&j.bp.diastolic){
+    const sy=parseInt(j.bp.systolic),di=parseInt(j.bp.diastolic);
+    const dup=(bpHistory||[]).some(r=>r&&same(r.date)&&parseInt(r.systolic)===sy&&parseInt(r.diastolic)===di);
+    plan.bp={systolic:sy,diastolic:di,pulse:parseInt(j.bp.pulse)||"",time:j.bp.time||"",dup};
+  }
+  // 體重
+  if(j.weight&&parseFloat(j.weight.value_kg)>0){
+    const w=parseFloat(j.weight.value_kg);
+    const dup=(weightHistory||[]).some(r=>r&&same(r.date)&&parseFloat(r.value_kg||r.value)===w);
+    plan.weight={value_kg:w,dup};
+  }
+  // 提醒：match＝更新既有（標題包含關鍵字），add＝新增
+  const rem=Array.isArray(reminders)?reminders:[];
+  (Array.isArray(j.reminders)?j.reminders:[]).forEach(x=>{
+    if(!x)return;
+    if(x.match){
+      const last=normalizeDate(x.lastDate||date);
+      rem.filter(r=>r&&String(r.title||"").includes(x.match)).forEach(r=>{
+        if(plan.reminders.some(p=>p.kind==="update"&&p.id===r.id))return;
+        const newer=!r.lastDate||normalizeDate(r.lastDate)<last;
+        plan.reminders.push({kind:"update",id:r.id,title:r.title,lastDate:last,
+          nextDate:addDaysStr(last,parseInt(r.intervalDays)||365),dup:!newer});
+      });
+    }else if(x.add&&x.add.id&&x.add.title){
+      const a=x.add;
+      plan.reminders.push({kind:"add",id:a.id,title:a.title,item:{id:a.id,title:a.title,icon:a.icon||"📌",
+        intervalDays:parseInt(a.intervalDays)||365,lastDate:a.lastDate||date,nextDate:a.nextDate||addDaysStr(a.lastDate||date,parseInt(a.intervalDays)||365)},
+        dup:rem.some(r=>r&&r.id===a.id)});
+    }
+  });
+  return {plan};
+};
+
+const ImportRow=({dup,children})=>(
+  <div style={{fontSize:11,padding:"4px 0",borderBottom:`1px solid ${C.border}`,color:dup?C.textMuted:C.text}}>
+    <span style={{textDecoration:dup?"line-through":"none"}}>{children}</span>{dup&&<span style={{color:C.amber,marginLeft:6}}>已存在，略過</span>}
+  </div>
+);
+const CheckupImportSection=({hj})=>{
+  const{labHistory,imagingHistory,bpHistory,weightHistory,reminders,setReminders,showToast,loadData,hospitalList,setHospitalList}=hj;
+  const [text,setText]=React.useState("");
+  const [plan,setPlan]=React.useState(null);
+  const [err,setErr]=React.useState("");
+  const [busy,setBusy]=React.useState(false);
+  const [progress,setProgress]=React.useState("");
+  const [result,setResult]=React.useState(null);
+  const fileRef=React.useRef(null);
+  const preview=(raw)=>{
+    setResult(null);
+    const r=buildCheckupPlan(raw,{labHistory,imagingHistory,bpHistory,weightHistory,reminders});
+    if(r.error){setErr(r.error);setPlan(null);}else{setErr("");setPlan(r.plan);}
+  };
+  const onFile=async(e)=>{
+    const f=e.target.files&&e.target.files[0];
+    if(!f)return;
+    try{const t=await f.text();setText(t);preview(t);}catch(x){setErr("讀檔失敗："+x.message);}
+    e.target.value="";
+  };
+  const todo=plan?[
+    plan.lab&&!plan.lab.dup?1:0,
+    plan.imaging.filter(x=>!x.dup).length,
+    plan.bp&&!plan.bp.dup?1:0,
+    plan.weight&&!plan.weight.dup?1:0,
+    plan.reminders.filter(x=>!x.dup).length,
+  ].reduce((a,b)=>a+b,0):0;
+  const run=async()=>{
+    if(!plan||busy)return;
+    setBusy(true);
+    const ok=[],fail=[];
+    const base={date:plan.date,hospital:plan.hospital,country:plan.country};
+    try{
+      if(plan.lab&&!plan.lab.dup){
+        setProgress("寫入抽血報告…");
+        await api.get("updateLabColumns");
+        const top={},extra={};
+        Object.entries(plan.lab.values).forEach(([k,v])=>{
+          if(LAB_TOP_KEYS.has(k))top[k]=v;
+          if(LAB_EXT_KEYS.has(k)||LAB_MAYBE_KEYS.has(k)||!LAB_TOP_KEYS.has(k))extra[k]=v;
+        });
+        const data={...top,...base,fasting:"空腹",note:plan.lab.note,id:"LAB"+Date.now(),createdAt:new Date().toISOString()};
+        if(Object.keys(extra).length)data.extra_data=JSON.stringify(extra);
+        const r=await api.post("append","lab_reports",data);
+        (r?.success?ok:fail).push(`抽血報告（${plan.lab.count} 項）`+(r?.success?"":"："+(r?.error||"失敗")));
+      }
+      for(let i=0;i<plan.imaging.length;i++){
+        const im=plan.imaging[i]; if(im.dup)continue;
+        setProgress(`寫入檢查紀錄 ${i+1}/${plan.imaging.length}…`);
+        const r=await api.post("append","imaging",{...base,type:im.type,finding:im.finding,recommendation:im.recommendation,nextDate:im.nextDate,driveUrl:"",note:im.note});
+        (r?.success?ok:fail).push(`檢查：${im.note||im.type}`+(r?.success?"":"："+(r?.error||"失敗")));
+      }
+      if(plan.bp&&!plan.bp.dup){
+        setProgress("寫入血壓…");
+        const r=await api.post("append","daily_bp",{date:plan.date,time:plan.bp.time,systolic:plan.bp.systolic,diastolic:plan.bp.diastolic,pulse:plan.bp.pulse,source:"醫院"});
+        (r?.success?ok:fail).push(`血壓 ${plan.bp.systolic}/${plan.bp.diastolic}`+(r?.success?"":"："+(r?.error||"失敗")));
+      }
+      if(plan.weight&&!plan.weight.dup){
+        setProgress("寫入體重…");
+        const r=await api.post("append","daily_weight",{date:plan.date,value_kg:plan.weight.value_kg});
+        (r?.success?ok:fail).push(`體重 ${plan.weight.value_kg} kg`+(r?.success?"":"："+(r?.error||"失敗")));
+      }
+      const remTodo=plan.reminders.filter(x=>!x.dup);
+      if(remTodo.length){
+        setProgress("更新追蹤提醒…");
+        let list=Array.isArray(reminders)?[...reminders]:[];
+        remTodo.forEach(x=>{
+          if(x.kind==="update")list=list.map(r=>r.id===x.id?{...r,lastDate:x.lastDate,nextDate:x.nextDate}:r);
+          else if(!list.some(r=>r.id===x.id))list.push(x.item);
+        });
+        setReminders(list);
+        LS.set("hj_reminders",list);
+        const r=await api.saveSetting("reminders",list);
+        ok.push(`追蹤提醒 ${remTodo.length} 項`+(r?.success===false||r?.error?"（本機已更新，雲端同步失敗）":""));
+      }
+      if(hospitalList&&!hospitalList.includes(plan.hospital)){
+        const h=[plan.hospital,...hospitalList].slice(0,10);
+        setHospitalList(h);LS.set("hj_hospitals",h);api.saveSetting("hospitals",h);
+      }
+    }catch(e){fail.push("中斷："+e.message);}
+    setProgress("");setBusy(false);setResult({ok,fail});setPlan(null);
+    showToast(fail.length?`⚠️ 匯入完成，${fail.length} 項失敗`:`✅ 已匯入 ${ok.length} 項`);
+    loadData();
+  };
+  const labLabel=(k)=>{const f=LAB_DISPLAY.find(x=>x.key===k);return f?f.label:k;};
+  return(
+    <div className="card">
+      <div className="card-title">🏥 健檢一次匯入</div>
+      <div style={{fontSize:11,color:C.textMuted,lineHeight:1.7,marginBottom:8}}>
+        選擇 Claude 整理好的健檢 JSON 檔（或貼上內容），預覽確認後一次寫入抽血、檢查、血壓、體重與追蹤提醒。同一天、同醫院已有的資料會自動略過。
+      </div>
+      <input ref={fileRef} type="file" accept=".json,application/json,text/plain" style={{display:"none"}} onChange={onFile}/>
+      <div style={{display:"flex",gap:8,marginBottom:8}}>
+        <button className="btn-secondary" style={ST.S2} onClick={()=>fileRef.current&&fileRef.current.click()} disabled={busy}>📂 選擇檔案</button>
+        <button className="btn-secondary" style={ST.S2} onClick={()=>preview(text)} disabled={busy||!text.trim()}>🔍 預覽</button>
+      </div>
+      <textarea className="input-field" rows={3} value={text} placeholder='或貼上 {"format":"hj-checkup", …}'
+        onChange={e=>{setText(e.target.value);setPlan(null);setErr("");}} style={{fontSize:11,fontFamily:"monospace",marginBottom:8}}/>
+      {err&&<div style={{fontSize:12,color:C.red,marginBottom:8}}>❌ {err}</div>}
+      {plan&&(
+        <div style={{border:`1px solid ${C.border}`,borderRadius:10,padding:10,marginBottom:8}}>
+          <div style={{fontSize:13,fontWeight:700,marginBottom:6}}>{plan.date}・{plan.hospital}</div>
+          {plan.lab&&(<>
+            <div style={{fontSize:11,color:C.green,marginTop:6}}>🩸 抽血 {plan.lab.count} 項</div>
+            <ImportRow dup={plan.lab.dup}>{Object.keys(plan.lab.values).slice(0,12).map(labLabel).join("、")}{plan.lab.count>12?` …等 ${plan.lab.count} 項`:""}</ImportRow>
+          </>)}
+          {plan.imaging.length>0&&<div style={{fontSize:11,color:C.green,marginTop:6}}>🔬 檢查紀錄 {plan.imaging.length} 筆</div>}
+          {plan.imaging.map((im,i)=><ImportRow key={i} dup={im.dup}>{im.note||im.type}：{im.finding.slice(0,40)}{im.finding.length>40?"…":""}</ImportRow>)}
+          {(plan.bp||plan.weight)&&<div style={{fontSize:11,color:C.green,marginTop:6}}>📏 量測</div>}
+          {plan.bp&&<ImportRow dup={plan.bp.dup}>血壓 {plan.bp.systolic}/{plan.bp.diastolic}{plan.bp.pulse?`，脈搏 ${plan.bp.pulse}`:""}</ImportRow>}
+          {plan.weight&&<ImportRow dup={plan.weight.dup}>體重 {plan.weight.value_kg} kg</ImportRow>}
+          {plan.reminders.length>0&&<div style={{fontSize:11,color:C.green,marginTop:6}}>📅 追蹤提醒</div>}
+          {plan.reminders.map((x,i)=><ImportRow key={i} dup={x.dup}>{x.kind==="add"?"新增":"更新"}：{x.title} → 下次 {x.kind==="add"?x.item.nextDate:x.nextDate}</ImportRow>)}
+          <button className="btn-primary" style={{marginTop:10}} disabled={busy||todo===0} onClick={run}>
+            {busy?(progress||"匯入中…"):todo===0?"全部已存在，無需匯入":`✅ 確認匯入（${todo} 項）`}
+          </button>
+        </div>
+      )}
+      {result&&(
+        <div style={{fontSize:12,lineHeight:1.7}}>
+          {result.ok.map((t,i)=><div key={"o"+i} style={{color:C.green}}>✅ {t}</div>)}
+          {result.fail.map((t,i)=><div key={"f"+i} style={{color:C.red}}>❌ {t}</div>)}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const SettingTab=({hj})=>{ const{apiKey,bpHistory,exerciseLog,glucoseHistory,hospitalList,imagingHistory,labHistory,lastSync,reminderSyncDone,reminders,setApiKey,setHospitalList,setReminders,showToast,sleepLog,weightHistory}=hj;
     const [inputKey,setInputKey]=useState(apiKey);
     const [keyDiag,setKeyDiag]=useState(""); // ★ v4.82 金鑰診斷結果
@@ -6659,7 +6956,8 @@ const SettingTab=({hj})=>{ const{apiKey,bpHistory,exerciseLog,glucoseHistory,hos
         </div>
 
         </Fold>
-        <Fold id="set_data" title="💾 資料與備份" sub="摘要・同步・匯出・醫院・背景">
+        <Fold id="set_data" title="💾 資料與備份" sub="健檢匯入・摘要・同步・匯出・醫院・背景">
+        <CheckupImportSection hj={hj}/>
         {/* 健康摘要匯出 */}
         <div className="card">
           <div className="card-title">📄 健康摘要報告</div>
@@ -7360,7 +7658,7 @@ ${overdues.length>0?`・過期追蹤（最急迫）：${overdues[0]}`:""}
     {
       const cached=LS.getJSON("hj_data_cache",null);
       if(cached&&typeof cached==="object"&&!Array.isArray(cached)){
-        if(cached.lab)setLabHistory(cleanRows(cached.lab,false));
+        if(cached.lab)setLabHistory(expandLabExtra(cleanRows(cached.lab,false)));
         if(cached.glu)setGlucoseHistory(cleanRows(cached.glu));
         if(cached.bp)setBpHistory(cleanRows(cached.bp));
         if(cached.wt)setWeightHistory(cleanRows(cached.wt));
@@ -7384,7 +7682,7 @@ ${overdues.length>0?`・過期追蹤（最急迫）：${overdues[0]}`:""}
         api.get("getAll",{sheet:"sleep_log"}),
       ]);
       // ★ v4.88 一律經 cleanRows 淨化，避免雲端異常資料造成白畫面
-      if(lab?.data){const v=cleanRows(lab.data,false);setLabHistory(v);cacheObj.lab=v;}
+      if(lab?.data){const v=expandLabExtra(cleanRows(lab.data,false));setLabHistory(v);cacheObj.lab=v;}
       if(glu?.data){const v=cleanRows(glu.data);setGlucoseHistory(v);cacheObj.glu=v;}
       if(bp?.data){const v=cleanRows(bp.data);setBpHistory(v);cacheObj.bp=v;}
       if(wt?.data){const v=cleanRows(wt.data);setWeightHistory(v);cacheObj.wt=v;}
@@ -7698,6 +7996,31 @@ ${overdues.length>0?`・過期追蹤（最急迫）：${overdues[0]}`:""}
    mo_abs=MO#/Monocyte#/單核球絕對值
    eo_abs=EO#/Eosinophil#/嗜酸性球絕對值
    ba_abs=BA#/Basophil#/嗜鹼性球絕對值
+   insulin=AC Insulin/飯前胰島素/空腹胰島素
+   insulin_resistance=HOMA-IR/胰島素阻抗評估
+   ldl_hdl=LDL/HDL ratio/低高密度脂蛋白比值
+   lpa=Lp(a)/脂蛋白(a)
+   hs_crp=hs-CRP/高敏感性C反應蛋白（mg/dL）
+   homocysteine=Homocysteine/同半胱胺酸
+   ck_mb=CK-MB/CPK MB/肌酸磷化酶同功酶MB型
+   vitamin_d3=25-OH Vitamin D/維生素D/維他命D
+   vit_b12=Vitamin B12/維生素B12
+   folate=Folic acid/葉酸
+   urine_malb=Microalbumin/微量白蛋白（尿液）
+   uacr=Albumin/Creatinine Ratio/白蛋白肌酸酐比/UACR
+   ca199=CA19-9
+   cyfra=CYFRA 21-1
+   free_psa=Free PSA/游離前列腺特異抗原
+   fpsa_ratio=Free/Total PSA/游離對全PSA比值（%）
+   ebv_vca_iga=EB病毒抗體IgA/EBV VCA IgA（填數值）
+   testosterone=Testosterone/睪固酮
+   ige=Total IgE/全免疫球蛋白E
+   ana=ANA/抗核抗體（填原文如 1:40(-)）
+   bapwv_r=右臂脈波傳導速度/RbaPWV；bapwv_l=左臂/LbaPWV
+   abi_r=右側踝臂血壓指數/Rabi；abi_l=左側/Labi
+   smi_dxa=DXA四肢骨骼肌肉質量；smi_bia=身體組成分析四肢骨骼肌肉質量/SMI
+   dxa_fat_pct=DXA體脂率；android_gynoid=雄性脂肪/雌性脂肪比
+   visceral_fat_area=內臟脂肪面積；whr=腰臀比
    hbsag=HBsAg（陰性填0，陽性填1）
    anti_hcv=Anti-HCV（陰性填0，陽性填1）
    anti_hbs=Anti-HBs（陰性填0，陽性填1）
