@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.97"; // v4.97: 健檢一次匯入（JSON→抽血/影像/血壓/體重/提醒）、新增 30+ 檢驗欄位（extra_data 存放＋載入時展開）
+const VERSION = "v4.98"; // v4.98: 趨勢頁新增「🖼️圖卡」相簿——上傳健康圖卡（帶檢查日期、分類），依日期分組、全螢幕縮放檢視、編輯刪除，同步到 Sheets
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -522,15 +522,15 @@ const compressImage = (file, maxSize) => new Promise((res) => {
   img.src = URL.createObjectURL(file);
 });
 
-const uploadToCloudinary = async (file) => {
+const uploadToCloudinary = async (file, maxSize, folder) => {
   const cloudName = localStorage.getItem("cloudinary_name");
   const uploadPreset = localStorage.getItem("cloudinary_preset");
   if (!cloudName || !uploadPreset) throw new Error("請先在設定頁填入 Cloudinary Cloud Name 和 Upload Preset");
-  const compressed = await compressImage(file);
+  const compressed = await compressImage(file, maxSize); // ★ v4.98 maxSize 未給＝沿用 1200
   const formData = new FormData();
   formData.append("file", compressed);
   formData.append("upload_preset", uploadPreset);
-  formData.append("folder", "health-journal");
+  formData.append("folder", folder || "health-journal");
   const resp = await fetch(
     `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
     { method: "POST", body: formData }
@@ -3451,8 +3451,217 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
   );};
 
 // ═══ TrendTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
+// ★ v4.98 健康圖卡相簿：清單存 hj_cards＋Sheets 設定 healthCards；圖片存 Cloudinary
+const CARD_CATS = ["整體","心血管","血糖代謝","肝腎","神經睡眠","身體組成","其他"];
+const CARD_ICON = {整體:"🩺",心血管:"❤️",血糖代謝:"🩸",肝腎:"🫘",神經睡眠:"🧠",身體組成:"💪",其他:"📄"};
+const cleanCards = (arr) => Array.isArray(arr) ? arr
+  .filter(c => c && typeof c === "object" && typeof c.url === "string" && c.url)
+  .map(c => ({
+    ...c,
+    id: c.id || ("CARD" + Math.random().toString(36).slice(2, 10)),
+    date: (d => /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : "")(normalizeDate(String(c.date || ""))),
+    title: String(c.title || ""),
+    category: CARD_CATS.includes(c.category) ? c.category : "其他",
+    source: String(c.source || ""),
+    note: String(c.note || ""),
+  })) : [];
+// Cloudinary 縮圖網址（非 Cloudinary 網址原樣返回）
+const cardThumb = (url) => /\/image\/upload\//.test(url) ? url.replace("/image/upload/", "/image/upload/w_480,c_limit,q_auto/") : url;
+
+const CardEditForm = ({ init, onSave, onCancel, saving }) => {
+  const [f, setF] = React.useState(init);
+  const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  return (
+    <div>
+      <div style={ST.S4}>
+        <div className="field-label">檢查日期 <span style={{color:C.red}}>*</span></div>
+        <input className="input-field" type="date" value={f.date || ""} onChange={e => set("date", e.target.value)} />
+      </div>
+      <div style={ST.S4}>
+        <div className="field-label">分類</div>
+        <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+          {CARD_CATS.map(c => (
+            <button key={c} className={`btn-sm ${f.category === c ? "active" : ""}`} onClick={() => set("category", c)}>{CARD_ICON[c]} {c}</button>
+          ))}
+        </div>
+      </div>
+      <div style={ST.S4}>
+        <div className="field-label">標題</div>
+        <input className="input-field" value={f.title || ""} placeholder="例：心血管系統評估報告（修正版）" onChange={e => set("title", e.target.value)} />
+      </div>
+      <div style={ST.S4}>
+        <div className="field-label">資料來源</div>
+        <input className="input-field" value={f.source || ""} placeholder="例：國泰健檢＋既往病史" onChange={e => set("source", e.target.value)} />
+      </div>
+      <div style={ST.S12}>
+        <div className="field-label">備註</div>
+        <input className="input-field" value={f.note || ""} placeholder="例：已逐項核對" onChange={e => set("note", e.target.value)} />
+      </div>
+      <div style={ST.S21}>
+        <button className="btn-secondary" style={ST.S2} onClick={onCancel} disabled={saving}>取消</button>
+        <button className="btn-primary" style={ST.S10} disabled={saving}
+          onClick={() => { if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date || "")) { alert("請填檢查日期"); return; } onSave(f); }}>
+          {saving ? "處理中…" : "💾 儲存"}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const HealthCardsSection = ({ hj }) => {
+  const { healthCards, setHealthCards, showToast } = hj;
+  const cards = Array.isArray(healthCards) ? healthCards : [];
+  const [filter, setFilter] = React.useState("全部");
+  const [adding, setAdding] = React.useState(false);
+  const [files, setFiles] = React.useState([]);
+  const [busy, setBusy] = React.useState("");
+  const [viewId, setViewId] = React.useState(null);
+  const [zoom, setZoom] = React.useState(1);
+  const [editing, setEditing] = React.useState(false);
+  const fileRef = React.useRef(null);
+
+  const persist = async (list) => {
+    setHealthCards(list);
+    LS.set("hj_cards", list);
+    const r = await api.saveSetting("healthCards", list);
+    if (!r || r.error || r.success === false) showToast("⚠️ 本機已存，雲端同步失敗（下次連線再試）");
+    return r;
+  };
+  const latestDate = cards.reduce((m, c) => (c.date > m ? c.date : m), "");
+  const shown = cards.filter(c => filter === "全部" || c.category === filter)
+    .sort((a, b) => b.date.localeCompare(a.date) || CARD_CATS.indexOf(a.category) - CARD_CATS.indexOf(b.category));
+  const groups = [];
+  shown.forEach(c => { const g = groups.find(x => x.date === c.date); g ? g.items.push(c) : groups.push({ date: c.date, items: [c] }); });
+  const usedCats = CARD_CATS.filter(c => cards.some(x => x.category === c));
+  const vIdx = shown.findIndex(c => c.id === viewId);
+  const view = vIdx >= 0 ? shown[vIdx] : null;
+  const openView = (id) => { setViewId(id); setZoom(1); setEditing(false); };
+
+  const doUpload = async (meta) => {
+    if (!files.length) { showToast("⚠️ 請先選擇圖片"); return; }
+    const added = [];
+    for (let i = 0; i < files.length; i++) {
+      setBusy(`上傳中 ${i + 1}/${files.length}…`);
+      try {
+        const url = await uploadToCloudinary(files[i], 2400, "health-journal/cards");
+        const title = meta.title ? (files.length > 1 ? `${meta.title}（${i + 1}）` : meta.title) : `${meta.category}評估`;
+        added.push({ id: "CARD" + Date.now() + "_" + i, url, date: meta.date, category: meta.category, title,
+          source: meta.source || "", note: meta.note || "", createdAt: new Date().toISOString() });
+      } catch (e) { showToast("❌ 第 " + (i + 1) + " 張上傳失敗：" + e.message); }
+    }
+    if (added.length) {
+      await persist([...cards, ...added]);
+      showToast(`✅ 已新增 ${added.length} 張圖卡`);
+      setFilter("全部");
+    }
+    setBusy(""); setFiles([]); setAdding(false);
+  };
+  const saveEdit = async (f) => {
+    await persist(cards.map(c => c.id === f.id ? { ...c, date: f.date, category: f.category, title: f.title, source: f.source, note: f.note } : c));
+    setEditing(false); showToast("✅ 圖卡資訊已更新");
+  };
+  const delCard = async (c) => {
+    if (!window.confirm(`確定刪除「${c.title || c.category}」（${c.date}）？`)) return;
+    const next = shown[vIdx + 1] || shown[vIdx - 1] || null;
+    await persist(cards.filter(x => x.id !== c.id));
+    setViewId(next ? next.id : null); showToast("✅ 已刪除");
+  };
+
+  return (
+    <div>
+      <div className="card">
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+          <div className="card-title" style={ST.S33}>🖼️ 健康圖卡 <span style={{fontSize:11,color:C.textMuted,fontWeight:400}}>{cards.length} 張</span></div>
+          {!adding && <button className="btn-sm active" onClick={() => setAdding(true)}>＋ 新增圖卡</button>}
+        </div>
+        {adding && (
+          <div style={{borderTop:`1px solid ${C.border}`,paddingTop:10}}>
+            <input ref={fileRef} type="file" accept="image/*" multiple style={{display:"none"}}
+              onChange={e => { setFiles(Array.from(e.target.files || [])); e.target.value = ""; }} />
+            <button className="btn-secondary" style={{width:"100%",marginBottom:10}} onClick={() => fileRef.current && fileRef.current.click()} disabled={!!busy}>
+              📷 {files.length ? `已選 ${files.length} 張（點此重選）` : "選擇圖片（可多選）"}
+            </button>
+            <CardEditForm init={{ date: latestDate || today(), category: "整體", title: "", source: "", note: "" }}
+              saving={!!busy} onCancel={() => { setAdding(false); setFiles([]); }} onSave={doUpload} />
+            {busy && <div style={{fontSize:12,color:C.green,marginTop:6}}>{busy}</div>}
+            <div style={{fontSize:10,color:C.textMuted,marginTop:6}}>多張一起上傳時會套用相同日期與分類，之後可逐張編輯。</div>
+          </div>
+        )}
+        {!adding && cards.length === 0 && (
+          <div style={{fontSize:12,color:C.textMuted,lineHeight:1.7}}>還沒有圖卡。核對過的健檢整理圖可以存在這裡，依檢查日期分組，回診時直接打開給醫師看。</div>
+        )}
+      </div>
+
+      {cards.length > 0 && (
+        <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
+          {["全部", ...usedCats].map(c => (
+            <button key={c} className={`btn-sm ${filter === c ? "active" : ""}`} onClick={() => setFilter(c)}>
+              {c === "全部" ? `全部 ${cards.length}` : `${CARD_ICON[c]} ${c}`}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {groups.map(g => (
+        <div key={g.date || "nodate"} className="card">
+          <div className="card-title">📅 {g.date || "未填日期"} <span style={{fontSize:11,color:C.textMuted,fontWeight:400}}>{g.items.length} 張</span></div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+            {g.items.map(c => (
+              <div key={c.id} onClick={() => openView(c.id)} style={{cursor:"pointer",border:`1px solid ${C.border}`,borderRadius:10,overflow:"hidden",background:C.bg}}>
+                <img src={cardThumb(c.url)} alt={c.title} loading="lazy" style={{width:"100%",height:110,objectFit:"cover",objectPosition:"top",display:"block"}} />
+                <div style={{padding:"6px 8px"}}>
+                  <div style={{fontSize:11,fontWeight:700,color:C.text,lineHeight:1.4,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{c.title || c.category}</div>
+                  <div style={{fontSize:10,color:C.textMuted}}>{CARD_ICON[c.category]} {c.category} · {c.date}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+
+      {view && (
+        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.96)",zIndex:1000,display:"flex",flexDirection:"column"}}>
+          <div style={{padding:"10px 12px",borderBottom:`1px solid ${C.border}`}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8}}>
+              <div style={{minWidth:0}}>
+                <div style={{fontSize:14,fontWeight:700,color:C.text}}>{view.title || view.category}</div>
+                <div style={{fontSize:11,color:C.textMuted}}>📅 {view.date} · {CARD_ICON[view.category]} {view.category}{view.source ? ` · ${view.source}` : ""}</div>
+                {view.note && <div style={{fontSize:11,color:C.textMuted}}>📝 {view.note}</div>}
+              </div>
+              <button className="btn-sm" onClick={() => setViewId(null)}>✕</button>
+            </div>
+            {!editing && (
+              <div style={{display:"flex",gap:6,marginTop:8,flexWrap:"wrap"}}>
+                <button className="btn-sm" disabled={vIdx <= 0} onClick={() => openView(shown[vIdx - 1].id)}>◀</button>
+                <button className="btn-sm" disabled={vIdx >= shown.length - 1} onClick={() => openView(shown[vIdx + 1].id)}>▶</button>
+                <button className="btn-sm" onClick={() => setZoom(z => Math.max(1, +(z - 0.5).toFixed(1)))}>－</button>
+                <span style={{fontSize:11,color:C.textMuted,alignSelf:"center"}}>{Math.round(zoom * 100)}%</span>
+                <button className="btn-sm" onClick={() => setZoom(z => Math.min(4, +(z + 0.5).toFixed(1)))}>＋</button>
+                <button className="btn-sm" onClick={() => window.open(view.url, "_blank")}>原圖</button>
+                <button className="btn-sm" onClick={() => setEditing(true)}>✏️ 編輯</button>
+                <button className="btn-sm" style={{color:C.red}} onClick={() => delCard(view)}>🗑️</button>
+              </div>
+            )}
+          </div>
+          {editing ? (
+            <div style={{padding:12,overflow:"auto"}}>
+              <CardEditForm key={view.id} init={view} onCancel={() => setEditing(false)} onSave={saveEdit} />
+            </div>
+          ) : (
+            <div style={{flex:1,overflow:"auto",WebkitOverflowScrolling:"touch"}}>
+              <img src={view.url} alt={view.title} onDoubleClick={() => setZoom(z => (z > 1 ? 1 : 2))}
+                style={{width:`${zoom * 100}%`,maxWidth:"none",display:"block"}} />
+            </div>
+          )}
+          <div style={{fontSize:10,color:C.textMuted,textAlign:"center",padding:4}}>{vIdx + 1} / {shown.length}　雙擊切換放大，按「原圖」可用雙指縮放</div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const TrendTab=({hj})=>{ const{analyzeTrend,bpHistory,glucoseHistory,imagingHistory,labHistory,setRecordTab,setShowTrackPicker,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,showToast,showTrackPicker,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,weightHistory}=hj;
-    const BTNS=[{key:"overview",label:"📊總覽"},{key:"radar",label:"雷達"},{key:"organ",label:"🫀器官"},{key:"glucose",label:"血糖"},{key:"bp",label:"血壓"},{key:"weight",label:"體重"},{key:"lab",label:"抽血指標"}];
+    const BTNS=[{key:"overview",label:"📊總覽"},{key:"cards",label:"🖼️圖卡"},{key:"radar",label:"雷達"},{key:"organ",label:"🫀器官"},{key:"glucose",label:"血糖"},{key:"bp",label:"血壓"},{key:"weight",label:"體重"},{key:"lab",label:"抽血指標"}];
     const gDaily=glucoseHistory.filter(r=>r.source!=="醫院").map(r=>({date:r.date,v:parseFloat(r.value_mgdl)}));
     const gHosp=glucoseHistory.filter(r=>r.source==="醫院").map(r=>({date:r.date,v:parseFloat(r.value_mgdl)}));
     const bpDaily=bpHistory.filter(r=>r.source!=="醫院");
@@ -3566,6 +3775,7 @@ const TrendTab=({hj})=>{ const{analyzeTrend,bpHistory,glucoseHistory,imagingHist
           );
         })()}
         {trendItem==="radar"&&<RadarSection bpHistory={bpHistory} labHistory={labHistory}/>}
+        {trendItem==="cards"&&<HealthCardsSection hj={hj}/>}
         {trendItem==="organ"&&(()=>{
           const today=new Date();
           // 把每筆影像歸到對應器官系統
@@ -7426,6 +7636,8 @@ function HealthJournalInner(){
   const [hospitalList,setHospitalList]=useState(
     LS.getJSON("hj_hospitals",["台灣新陳代謝科","越南醫院"])
   );
+  // ★ v4.98 健康圖卡
+  const [healthCards,setHealthCards]=useState(()=>cleanCards(LS.getJSON("hj_cards",[])));
 
   // 提醒
   const DEFAULT_REMINDERS=[
@@ -7725,6 +7937,12 @@ ${overdues.length>0?`・過期追蹤（最急迫）：${overdues[0]}`:""}
           setReminders(r);
           localStorage.setItem("hj_reminders",JSON.stringify(r));
           if(JSON.stringify(raw)!==JSON.stringify(r)) api.saveSetting("reminders",r);
+        }
+        if(s.healthCards){
+          try{
+            const raw=JSON.parse(s.healthCards);
+            if(Array.isArray(raw)){const c=cleanCards(raw);setHealthCards(c);LS.set("hj_cards",c);}
+          }catch(e){console.warn("雲端 healthCards 格式異常，已略過",e);}
         }
         if(s.trackItems){
           const t=JSON.parse(s.trackItems);
@@ -8769,7 +8987,7 @@ ${exSummary}
   ];
 
   // ★ v4.74 元件context：集中傳遞父層state/函數給模組層元件
-  const hj={addHospitalFollowups,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setGlucoseHistory,setHospitalList,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,setWeightHistory,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
+  const hj={addHospitalFollowups,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setGlucoseHistory,setHealthCards,setHospitalList,healthCards,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,setWeightHistory,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
   return(
     <>
       <style>{styles}</style>
