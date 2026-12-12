@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.99"; // v4.99: 趨勢圖防重疊——日期上下兩排交錯（點多時間隔顯示）、數值標籤依走勢上下避讓、參考線數值移到右側
+const VERSION = "v5.00"; // v5.00: 圖卡分類對齊 00–13（＋其他）、「檢驗日期」預設最近一次檢驗、多張上傳自動辨識分類與日期（檔名→Gemini 讀標題）
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -3495,22 +3495,94 @@ const HomeTab=({hj})=>{ const{addHospitalFollowups,aiReport,aiReportDate,bpHisto
   );};
 
 // ═══ TrendTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
-// ★ v4.98 健康圖卡相簿：清單存 hj_cards＋Sheets 設定 healthCards；圖片存 Cloudinary
-const CARD_CATS = ["整體","心血管","血糖代謝","肝腎","神經睡眠","身體組成","其他"];
-const CARD_ICON = {整體:"🩺",心血管:"❤️",血糖代謝:"🩸",肝腎:"🫘",神經睡眠:"🧠",身體組成:"💪",其他:"📄"};
+// ★ v5.00 健康圖卡相簿：分類對齊 ChatGPT「健康資訊」專案 00–13（＋99 其他）；檢驗日期；多張自動辨識
+//   清單存 hj_cards＋Sheets 設定 healthCards；圖片存 Cloudinary；category 存兩位數代碼
+const CARD_CATS = [
+  { code: "00", label: "整體健康評估與歷年趨勢", short: "整體", icon: "🩺", kw: ["整體", "總覽", "歷年趨勢"] },
+  { code: "01", label: "心血管系統", short: "心血管", icon: "❤️", kw: ["心血管", "心臟"] },
+  { code: "02", label: "血糖與代謝系統", short: "血糖代謝", icon: "🩸", kw: ["血糖", "代謝", "糖尿"] },
+  { code: "03", label: "神經與睡眠系統", short: "神經睡眠", icon: "🧠", kw: ["神經", "睡眠"] },
+  { code: "04", label: "身體組成與肌肉骨骼", short: "身體組成", icon: "💪", kw: ["身體組成", "肌肉骨骼", "骨骼", "骨質"] },
+  { code: "05", label: "肝膽與消化系統", short: "肝膽消化", icon: "🟠", kw: ["肝膽", "消化", "肝臟"] },
+  { code: "06", label: "腎臟與泌尿系統", short: "腎臟泌尿", icon: "🫘", kw: ["腎臟", "泌尿", "腎"] },
+  { code: "07", label: "肺部與呼吸系統", short: "肺部呼吸", icon: "🫁", kw: ["肺部", "呼吸", "肺"] },
+  { code: "08", label: "腫瘤與癌症篩檢", short: "腫瘤篩檢", icon: "🎗️", kw: ["腫瘤", "癌症"] },
+  { code: "09", label: "血液、免疫與營養荷爾蒙", short: "血液免疫", icon: "🧬", kw: ["血液", "免疫", "荷爾蒙", "營養荷爾蒙"] },
+  { code: "10", label: "眼科與耳鼻喉系統", short: "眼耳鼻喉", icon: "👁️", kw: ["眼科", "耳鼻喉", "視力", "聽力"] },
+  { code: "11", label: "日常飲食與營養管理", short: "飲食營養", icon: "🥗", kw: ["飲食", "營養管理"] },
+  { code: "12", label: "運動與健身管理", short: "運動健身", icon: "🏃", kw: ["運動", "健身"] },
+  { code: "13", label: "藥物與保健食品管理", short: "藥物保健", icon: "💊", kw: ["藥物", "保健食品", "用藥"] },
+  { code: "99", label: "其他", short: "其他", icon: "📄", kw: [] },
+];
+const CARD_CODES = CARD_CATS.map(c => c.code);
+const cardCat = (code) => CARD_CATS.find(c => c.code === code) || CARD_CATS[CARD_CATS.length - 1];
+// 舊版（v4.98–4.99）分類名稱 → 代碼
+const CARD_LEGACY = { 整體: "00", 心血管: "01", 血糖代謝: "02", 神經睡眠: "03", 身體組成: "04", 肝腎: "05", 其他: "99" };
+const isRealDate = (d) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d || "")) return false;
+  const [y, m, dd] = d.split("-").map(Number);
+  const x = new Date(y, m - 1, dd);               // 用本地年月日比對（toISOString 會轉 UTC，在 UTC+7 會差一天）
+  return x.getFullYear() === y && x.getMonth() === m - 1 && x.getDate() === dd;
+};
 const cleanCards = (arr) => Array.isArray(arr) ? arr
   .filter(c => c && typeof c === "object" && typeof c.url === "string" && c.url)
-  .map(c => ({
-    ...c,
-    id: c.id || ("CARD" + Math.random().toString(36).slice(2, 10)),
-    date: (d => /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : "")(normalizeDate(String(c.date || ""))),
-    title: String(c.title || ""),
-    category: CARD_CATS.includes(c.category) ? c.category : "其他",
-    source: String(c.source || ""),
-    note: String(c.note || ""),
-  })) : [];
-// Cloudinary 縮圖網址（非 Cloudinary 網址原樣返回）
+  .map(c => {
+    const raw = String(c.category || "");
+    const code = CARD_CODES.includes(raw) ? raw : (CARD_LEGACY[raw] || (CARD_CODES.includes(raw.slice(0, 2)) ? raw.slice(0, 2) : "99"));
+    const d = normalizeDate(String(c.date || ""));
+    return {
+      ...c,
+      id: c.id || ("CARD" + Math.random().toString(36).slice(2, 10)),
+      date: isRealDate(d) ? d : "",
+      title: String(c.title || ""),
+      category: code,
+      source: String(c.source || ""),
+      note: String(c.note || ""),
+    };
+  }) : [];
 const cardThumb = (url) => /\/image\/upload\//.test(url) ? url.replace("/image/upload/", "/image/upload/w_480,c_limit,q_auto/") : url;
+
+// 檔名判斷分類：取命中最長關鍵字的分類（同長取編號小者）；檔名開頭若是「05_」「05 」也直接採用
+const guessCatFromName = (name) => {
+  const n = String(name || "");
+  const m = n.match(/^(\d{2})[\s_\-.]/);
+  if (m && CARD_CODES.includes(m[1]) && m[1] !== "99") return m[1];
+  let best = null, bestLen = 0;
+  CARD_CATS.forEach(c => c.kw.forEach(k => { if (n.includes(k) && k.length > bestLen) { best = c.code; bestLen = k.length; } }));
+  return best;
+};
+// 檔名判斷日期：20261028 / 2026-10-28 / 2026_10_28
+const guessDateFromName = (name) => {
+  const m = String(name || "").match(/(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})/);
+  if (!m) return "";
+  const d = `${m[1]}-${m[2]}-${m[3]}`;
+  return isRealDate(d) ? d : "";
+};
+// Gemini 讀圖卡標題與檢查日期
+const aiReadCard = async (file) => {
+  const small = await compressImage(file, 1400);
+  const b64 = await fileToBase64(small);
+  const codes = CARD_CATS.map(c => `${c.code} ${c.label}`).join("、");
+  const prompt = `這是一張健康報告整理圖卡。只看最上方的主標題與標示的「檢查日期／檢驗日期」，回傳 JSON：
+{"category":"兩位數代碼","date":"YYYY-MM-DD 或空字串","title":"圖卡主標題"}
+分類代碼只能從這些選：${codes}。
+date 只能取圖上標示的檢查／檢驗日期（例如 2026/10/28 → 2026-10-28），看不到就給空字串，不可用今天或猜測。
+只回 JSON，不要其他文字。`;
+  const t = await callAI([{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } }, { type: "text", text: prompt }] }], 200);
+  const m = t.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error("AI 回覆格式錯誤");
+  const j = JSON.parse(m[0]);
+  const code = String(j.category || "").slice(0, 2);
+  const d = normalizeDate(String(j.date || ""));
+  return { category: CARD_CODES.includes(code) ? code : "", date: isRealDate(d) ? d : "", title: String(j.title || "").slice(0, 60) };
+};
+
+const CatSelect = ({ value, onChange, style }) => (
+  <select className="input-field" value={value || ""} onChange={e => onChange(e.target.value)} style={style}>
+    <option value="">— 請選分類 —</option>
+    {CARD_CATS.map(c => <option key={c.code} value={c.code}>{c.code} {c.label}</option>)}
+  </select>
+);
 
 const CardEditForm = ({ init, onSave, onCancel, saving }) => {
   const [f, setF] = React.useState(init);
@@ -3518,16 +3590,12 @@ const CardEditForm = ({ init, onSave, onCancel, saving }) => {
   return (
     <div>
       <div style={ST.S4}>
-        <div className="field-label">檢查日期 <span style={{color:C.red}}>*</span></div>
+        <div className="field-label">檢驗日期 <span style={{color:C.red}}>*</span> <span style={{fontSize:10,color:C.textMuted}}>（檢查當天，不是上傳日）</span></div>
         <input className="input-field" type="date" value={f.date || ""} onChange={e => set("date", e.target.value)} />
       </div>
       <div style={ST.S4}>
         <div className="field-label">分類</div>
-        <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
-          {CARD_CATS.map(c => (
-            <button key={c} className={`btn-sm ${f.category === c ? "active" : ""}`} onClick={() => set("category", c)}>{CARD_ICON[c]} {c}</button>
-          ))}
-        </div>
+        <CatSelect value={f.category} onChange={v => set("category", v)} />
       </div>
       <div style={ST.S4}>
         <div className="field-label">標題</div>
@@ -3544,7 +3612,12 @@ const CardEditForm = ({ init, onSave, onCancel, saving }) => {
       <div style={ST.S21}>
         <button className="btn-secondary" style={ST.S2} onClick={onCancel} disabled={saving}>取消</button>
         <button className="btn-primary" style={ST.S10} disabled={saving}
-          onClick={() => { if (!/^\d{4}-\d{2}-\d{2}$/.test(f.date || "")) { alert("請填檢查日期"); return; } onSave(f); }}>
+          onClick={() => {
+            if (!isRealDate(f.date)) { alert("請填檢驗日期"); return; }
+            if (!f.category) { alert("請選分類"); return; }
+            if (f.date === today() && !window.confirm("檢驗日期是今天（上傳日），確定不是檢查當天的日期嗎？")) return;
+            onSave(f);
+          }}>
           {saving ? "處理中…" : "💾 儲存"}
         </button>
       </div>
@@ -3553,16 +3626,22 @@ const CardEditForm = ({ init, onSave, onCancel, saving }) => {
 };
 
 const HealthCardsSection = ({ hj }) => {
-  const { healthCards, setHealthCards, showToast } = hj;
+  const { healthCards, setHealthCards, showToast, labHistory, imagingHistory } = hj;
   const cards = Array.isArray(healthCards) ? healthCards : [];
-  const [filter, setFilter] = React.useState("全部");
+  const [filter, setFilter] = React.useState("all");
   const [adding, setAdding] = React.useState(false);
-  const [files, setFiles] = React.useState([]);
+  const [items, setItems] = React.useState([]);     // 待上傳：{id,file,preview,category,date,title,status,src}
+  const [source, setSource] = React.useState("");
   const [busy, setBusy] = React.useState("");
   const [viewId, setViewId] = React.useState(null);
   const [zoom, setZoom] = React.useState(1);
   const [editing, setEditing] = React.useState(false);
   const fileRef = React.useRef(null);
+
+  // 最近一次檢驗日期：App 內最新的抽血或影像紀錄（找不到才用最新圖卡日期，再不行留空）
+  const latestExam = [...(labHistory || []), ...(imagingHistory || [])]
+    .map(r => r && normalizeDate(String(r.date || ""))).filter(isRealDate).sort().pop()
+    || cards.map(c => c.date).filter(isRealDate).sort().pop() || "";
 
   const persist = async (list) => {
     setHealthCards(list);
@@ -3571,45 +3650,85 @@ const HealthCardsSection = ({ hj }) => {
     if (!r || r.error || r.success === false) showToast("⚠️ 本機已存，雲端同步失敗（下次連線再試）");
     return r;
   };
-  const latestDate = cards.reduce((m, c) => (c.date > m ? c.date : m), "");
-  const shown = cards.filter(c => filter === "全部" || c.category === filter)
-    .sort((a, b) => b.date.localeCompare(a.date) || CARD_CATS.indexOf(a.category) - CARD_CATS.indexOf(b.category));
-  const groups = [];
-  shown.forEach(c => { const g = groups.find(x => x.date === c.date); g ? g.items.push(c) : groups.push({ date: c.date, items: [c] }); });
-  const usedCats = CARD_CATS.filter(c => cards.some(x => x.category === c));
-  const vIdx = shown.findIndex(c => c.id === viewId);
-  const view = vIdx >= 0 ? shown[vIdx] : null;
-  const openView = (id) => { setViewId(id); setZoom(1); setEditing(false); };
+  const patchItem = (id, p) => setItems(prev => prev.map(x => x.id === id ? { ...x, ...p } : x));
 
-  const doUpload = async (meta) => {
-    if (!files.length) { showToast("⚠️ 請先選擇圖片"); return; }
-    const added = [];
-    for (let i = 0; i < files.length; i++) {
-      setBusy(`上傳中 ${i + 1}/${files.length}…`);
+  // 選檔 → 檔名先判斷 → 不足的用 Gemini 逐張讀標題與日期
+  const onPick = async (fileList) => {
+    const fs = Array.from(fileList || []);
+    if (!fs.length) return;
+    const base = fs.map((f, i) => {
+      const cat = guessCatFromName(f.name) || "";
+      const d = guessDateFromName(f.name);
+      let preview = "";
+      try { preview = URL.createObjectURL(f); } catch (e) { }
+      return { id: "P" + Date.now() + "_" + i, file: f, preview, category: cat, date: d || latestExam, title: "",
+        dateSrc: d ? "檔名" : (latestExam ? "預設" : ""), catSrc: cat ? "檔名" : "", status: "" };
+    });
+    setItems(base);
+    const hasKey = !!(localStorage.getItem("hj_apikey") || "").trim();
+    for (const it of base) {
+      if (it.catSrc && it.dateSrc === "檔名") continue;
+      if (!hasKey) { patchItem(it.id, { status: it.catSrc ? "" : "請手動選分類（未設 Gemini 金鑰）" }); continue; }
+      patchItem(it.id, { status: "🔍 AI 辨識中…" });
       try {
-        const url = await uploadToCloudinary(files[i], 2400, "health-journal/cards");
-        const title = meta.title ? (files.length > 1 ? `${meta.title}（${i + 1}）` : meta.title) : `${meta.category}評估`;
-        added.push({ id: "CARD" + Date.now() + "_" + i, url, date: meta.date, category: meta.category, title,
-          source: meta.source || "", note: meta.note || "", createdAt: new Date().toISOString() });
+        const r = await aiReadCard(it.file);
+        const p = { status: "" };
+        if (!it.catSrc && r.category) { p.category = r.category; p.catSrc = "AI"; }
+        if (it.dateSrc !== "檔名" && r.date) { p.date = r.date; p.dateSrc = "AI"; }
+        if (r.title) { p.title = r.title; p.aiCat = r.category || ""; }
+        if (!it.catSrc && !r.category) p.status = "AI 看不出分類，請手動選";
+        patchItem(it.id, p);
+      } catch (e) {
+        patchItem(it.id, { status: "AI 辨識失敗：" + String(e.message || e).slice(0, 40) + "，請手動確認" });
+      }
+    }
+  };
+
+  const doUpload = async () => {
+    if (!items.length) { showToast("⚠️ 請先選擇圖片"); return; }
+    const bad = items.findIndex(x => !x.category || !isRealDate(x.date));
+    if (bad >= 0) { alert(`第 ${bad + 1} 張還沒選分類或檢驗日期`); return; }
+    const t = today(); const nToday = items.filter(x => x.date === t).length;
+    if (nToday && !window.confirm(`有 ${nToday} 張的檢驗日期是今天（上傳日），確定不是檢查當天的日期嗎？`)) return;
+    const added = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      setBusy(`上傳中 ${i + 1}/${items.length}…`);
+      try {
+        const url = await uploadToCloudinary(it.file, 2400, "health-journal/cards");
+        added.push({ id: "CARD" + Date.now() + "_" + i, url, date: it.date, category: it.category,
+          title: it.title || cardCat(it.category).label, source, note: "", createdAt: new Date().toISOString() });
       } catch (e) { showToast("❌ 第 " + (i + 1) + " 張上傳失敗：" + e.message); }
     }
     if (added.length) {
       await persist([...cards, ...added]);
       showToast(`✅ 已新增 ${added.length} 張圖卡`);
-      setFilter("全部");
+      setFilter("all");
     }
-    setBusy(""); setFiles([]); setAdding(false);
+    items.forEach(x => { try { x.preview && URL.revokeObjectURL(x.preview); } catch (e) { } });
+    setBusy(""); setItems([]); setAdding(false); setSource("");
   };
   const saveEdit = async (f) => {
     await persist(cards.map(c => c.id === f.id ? { ...c, date: f.date, category: f.category, title: f.title, source: f.source, note: f.note } : c));
     setEditing(false); showToast("✅ 圖卡資訊已更新");
   };
+
+  const shown = cards.filter(c => filter === "all" || c.category === filter)
+    .sort((a, b) => b.date.localeCompare(a.date) || a.category.localeCompare(b.category));
+  const groups = [];
+  shown.forEach(c => { const g = groups.find(x => x.date === c.date); g ? g.items.push(c) : groups.push({ date: c.date, items: [c] }); });
+  const usedCats = CARD_CATS.filter(c => cards.some(x => x.category === c.code));
+  const vIdx = shown.findIndex(c => c.id === viewId);
+  const view = vIdx >= 0 ? shown[vIdx] : null;
+  const openView = (id) => { setViewId(id); setZoom(1); setEditing(false); };
   const delCard = async (c) => {
-    if (!window.confirm(`確定刪除「${c.title || c.category}」（${c.date}）？`)) return;
+    if (!window.confirm(`確定刪除「${c.title || cardCat(c.category).label}」（${c.date}）？`)) return;
     const next = shown[vIdx + 1] || shown[vIdx - 1] || null;
     await persist(cards.filter(x => x.id !== c.id));
     setViewId(next ? next.id : null); showToast("✅ 已刪除");
   };
+  const analyzing = items.some(x => x.status && x.status.startsWith("🔍"));
+  const srcTag = (s) => s ? <span style={{fontSize:9,color:s === "預設" ? C.amber : C.green,marginLeft:4}}>{s === "預設" ? "預設，請確認" : "來自" + s}</span> : null;
 
   return (
     <div>
@@ -3621,26 +3740,63 @@ const HealthCardsSection = ({ hj }) => {
         {adding && (
           <div style={{borderTop:`1px solid ${C.border}`,paddingTop:10}}>
             <input ref={fileRef} type="file" accept="image/*" multiple style={{display:"none"}}
-              onChange={e => { setFiles(Array.from(e.target.files || [])); e.target.value = ""; }} />
-            <button className="btn-secondary" style={{width:"100%",marginBottom:10}} onClick={() => fileRef.current && fileRef.current.click()} disabled={!!busy}>
-              📷 {files.length ? `已選 ${files.length} 張（點此重選）` : "選擇圖片（可多選）"}
+              onChange={e => { const fl = e.target.files; onPick(fl); e.target.value = ""; }} />
+            <button className="btn-secondary" style={{width:"100%",marginBottom:8}} onClick={() => fileRef.current && fileRef.current.click()} disabled={!!busy}>
+              📷 {items.length ? `已選 ${items.length} 張（點此重選）` : "選擇圖片（可多選，自動辨識分類與檢驗日期）"}
             </button>
-            <CardEditForm init={{ date: latestDate || today(), category: "整體", title: "", source: "", note: "" }}
-              saving={!!busy} onCancel={() => { setAdding(false); setFiles([]); }} onSave={doUpload} />
-            {busy && <div style={{fontSize:12,color:C.green,marginTop:6}}>{busy}</div>}
-            <div style={{fontSize:10,color:C.textMuted,marginTop:6}}>多張一起上傳時會套用相同日期與分類，之後可逐張編輯。</div>
+            {items.length > 1 && (
+              <button className="btn-sm" style={{marginBottom:8}} disabled={!!busy}
+                onClick={() => setItems(prev => prev.map(x => ({ ...x, date: prev[0].date, dateSrc: prev[0].dateSrc })))}>
+                📅 全部套用第 1 張的日期（{items[0].date || "未填"}）
+              </button>
+            )}
+            {items.map((it, i) => (
+              <div key={it.id} style={{display:"flex",gap:8,padding:"8px 0",borderTop:`1px solid ${C.border}`}}>
+                {it.preview ? <img src={it.preview} alt="" style={{width:56,height:72,objectFit:"cover",objectPosition:"top",borderRadius:6,flexShrink:0}} />
+                  : <div style={{width:56,height:72,borderRadius:6,background:C.bg,flexShrink:0}} />}
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:10,color:C.textMuted,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{i + 1}. {it.file && it.file.name}</div>
+                  <div style={{display:"flex",alignItems:"center"}}>
+                    <CatSelect value={it.category} onChange={v => patchItem(it.id, { category: v, catSrc: "", ...(it.title && it.aiCat !== v ? { title: "" } : {}) })} style={{fontSize:12,padding:"4px 6px",marginTop:4}} />
+                  </div>
+                  {srcTag(it.catSrc)}
+                  <input className="input-field" type="date" value={it.date || ""} style={{fontSize:12,padding:"4px 6px",marginTop:4}}
+                    onChange={e => patchItem(it.id, { date: e.target.value, dateSrc: "" })} />
+                  {srcTag(it.dateSrc)}
+                  {it.title && <div style={{fontSize:10,color:C.textMuted,marginTop:2}}>標題：{it.title}</div>}
+                  {it.status && <div style={{fontSize:10,color:it.status.startsWith("🔍") ? C.green : C.amber,marginTop:2}}>{it.status}</div>}
+                </div>
+                <button className="btn-sm" style={{alignSelf:"flex-start"}} disabled={!!busy}
+                  onClick={() => setItems(prev => prev.filter(x => x.id !== it.id))}>✕</button>
+              </div>
+            ))}
+            {items.length > 0 && (
+              <div style={{marginTop:8}}>
+                <div className="field-label">資料來源（套用全部，可空白）</div>
+                <input className="input-field" value={source} placeholder="例：國泰健檢＋既往病史" onChange={e => setSource(e.target.value)} />
+              </div>
+            )}
+            <div style={{...ST.S21,marginTop:10}}>
+              <button className="btn-secondary" style={ST.S2} disabled={!!busy} onClick={() => { setAdding(false); setItems([]); }}>取消</button>
+              <button className="btn-primary" style={ST.S10} disabled={!!busy || analyzing || !items.length} onClick={doUpload}>
+                {busy || (analyzing ? "AI 辨識中…" : `⬆️ 上傳 ${items.length} 張`)}
+              </button>
+            </div>
+            <div style={{fontSize:10,color:C.textMuted,marginTop:6,lineHeight:1.6}}>
+              分類與日期先看檔名，再由 Gemini 讀圖卡標題與「檢查日期」。標「預設，請確認」的是 App 最近一次檢驗日（{latestExam || "無"}），請核對。
+            </div>
           </div>
         )}
         {!adding && cards.length === 0 && (
-          <div style={{fontSize:12,color:C.textMuted,lineHeight:1.7}}>還沒有圖卡。核對過的健檢整理圖可以存在這裡，依檢查日期分組，回診時直接打開給醫師看。</div>
+          <div style={{fontSize:12,color:C.textMuted,lineHeight:1.7}}>還沒有圖卡。核對過的健檢整理圖可以存在這裡，依檢驗日期分組，回診時直接打開給醫師看。</div>
         )}
       </div>
 
       {cards.length > 0 && (
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}}>
-          {["全部", ...usedCats].map(c => (
-            <button key={c} className={`btn-sm ${filter === c ? "active" : ""}`} onClick={() => setFilter(c)}>
-              {c === "全部" ? `全部 ${cards.length}` : `${CARD_ICON[c]} ${c}`}
+          {[{ code: "all" }, ...usedCats].map(c => (
+            <button key={c.code} className={`btn-sm ${filter === c.code ? "active" : ""}`} onClick={() => setFilter(c.code)}>
+              {c.code === "all" ? `全部 ${cards.length}` : `${c.code} ${c.short}`}
             </button>
           ))}
         </div>
@@ -3654,8 +3810,8 @@ const HealthCardsSection = ({ hj }) => {
               <div key={c.id} onClick={() => openView(c.id)} style={{cursor:"pointer",border:`1px solid ${C.border}`,borderRadius:10,overflow:"hidden",background:C.bg}}>
                 <img src={cardThumb(c.url)} alt={c.title} loading="lazy" style={{width:"100%",height:110,objectFit:"cover",objectPosition:"top",display:"block"}} />
                 <div style={{padding:"6px 8px"}}>
-                  <div style={{fontSize:11,fontWeight:700,color:C.text,lineHeight:1.4,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{c.title || c.category}</div>
-                  <div style={{fontSize:10,color:C.textMuted}}>{CARD_ICON[c.category]} {c.category} · {c.date}</div>
+                  <div style={{fontSize:11,fontWeight:700,color:C.text,lineHeight:1.4,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{c.title || cardCat(c.category).label}</div>
+                  <div style={{fontSize:10,color:C.textMuted}}>{cardCat(c.category).icon} {c.category} {cardCat(c.category).short} · {c.date}</div>
                 </div>
               </div>
             ))}
@@ -3668,8 +3824,8 @@ const HealthCardsSection = ({ hj }) => {
           <div style={{padding:"10px 12px",borderBottom:`1px solid ${C.border}`}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8}}>
               <div style={{minWidth:0}}>
-                <div style={{fontSize:14,fontWeight:700,color:C.text}}>{view.title || view.category}</div>
-                <div style={{fontSize:11,color:C.textMuted}}>📅 {view.date} · {CARD_ICON[view.category]} {view.category}{view.source ? ` · ${view.source}` : ""}</div>
+                <div style={{fontSize:14,fontWeight:700,color:C.text}}>{view.title || cardCat(view.category).label}</div>
+                <div style={{fontSize:11,color:C.textMuted}}>📅 檢驗日期 {view.date} · {cardCat(view.category).icon} {view.category} {cardCat(view.category).label}{view.source ? ` · ${view.source}` : ""}</div>
                 {view.note && <div style={{fontSize:11,color:C.textMuted}}>📝 {view.note}</div>}
               </div>
               <button className="btn-sm" onClick={() => setViewId(null)}>✕</button>
