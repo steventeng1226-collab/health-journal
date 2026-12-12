@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v4.98"; // v4.98: 趨勢頁新增「🖼️圖卡」相簿——上傳健康圖卡（帶檢查日期、分類），依日期分組、全螢幕縮放檢視、編輯刪除，同步到 Sheets
+const VERSION = "v4.99"; // v4.99: 趨勢圖防重疊——日期上下兩排交錯（點多時間隔顯示）、數值標籤依走勢上下避讓、參考線數值移到右側
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -2756,20 +2756,60 @@ const LineChart=React.memo(({datasets,min=0,max=200,refLines=[],height=120,statu
       if(st==="warn")return C.amber;
       return C.green;
     };
+    // ★ v4.99 防重疊：日期超過 8 個改上下兩排交錯；兩排仍擠時間隔顯示（最後一筆一定顯示）
+    const nD=allDates.length;
+    const twoRows=nD>8;
+    const LABEL_W=26;                                   // 「10/28」字寬（font 9）＋間距
+    const gapX=nD>1?(W-P*2)/(nD-1):W;
+    const step=Math.max(1,Math.ceil(LABEL_W/(gapX*(twoRows?2:1))));
+    const shownIdx=[];for(let i=0;i<nD;i+=step)shownIdx.push(i);
+    if(shownIdx[shownIdx.length-1]!==nD-1){                // 最後一筆一定顯示：太靠近就取代前一個
+      if(shownIdx.length>1&&nD-1-shownIdx[shownIdx.length-1]<step)shownIdx[shownIdx.length-1]=nD-1;else shownIdx.push(nD-1);
+    }
+    const dateRow={};shownIdx.forEach((i,k)=>{dateRow[i]=twoRows?k%2:0;});
+    const extraH=twoRows?11:0;
+    // ★ v4.99 數值標籤：放在遠離折線的一側（峰在上、谷在下）；與前一個同側且太近就翻面；碰上下緣也翻面
+    const labelPos=(data)=>{
+      const out=[];let prev=null;
+      data.forEach((p,i)=>{
+        const xi=allDates.indexOf(p.date);
+        const x=toX(xi),y=toY(p.v);
+        const nb=[data[i-1],data[i+1]].filter(Boolean).map(q=>q.v);
+        let above=nb.length===0?true:p.v>=nb.reduce((a,b)=>a+b,0)/nb.length;
+        const w=String(p.v).length*5.6+4;
+        if(prev&&prev.above===above&&Math.abs(x-prev.x)<(w+prev.w)/2&&Math.abs(y-prev.y)<14){
+          // 最後一點優先留在上方（下方靠近右側參考線數值），改翻前一個
+          if(i===data.length-1&&i>0&&above){out[i-1].above=!out[i-1].above;}else above=!above;
+        }
+        if(above&&y-8<9)above=false;
+        if(!above&&y+15>H-2)above=true;
+        // 首尾點：靠內對齊，避免壓到左側刻度與右側參考線文字
+        const anchor=xi===0&&nD>1?"start":xi===nD-1&&nD>1?"end":"middle";
+        const tx=anchor==="start"?x-3:anchor==="end"?x+3:x;
+        out.push({x,y,above,w,anchor,tx});prev={x,y,above,w};
+      });
+      // 點太密（>16）：只標示有顯示日期的點＋最高＋最低
+      if(nD>16){
+        const vs=data.map(q=>q.v);const hi=vs.indexOf(Math.max(...vs)),lo=vs.indexOf(Math.min(...vs));
+        out.forEach((o,i)=>{const xi=allDates.indexOf(data[i].date);o.show=dateRow[xi]!==undefined||i===hi||i===lo;});
+      }else out.forEach(o=>{o.show=true;});
+      return out;
+    };
+    const fmtTick=v=>(max-min)<10?(Math.round(v*10)/10).toFixed(1):Math.round(v);
     return(
-      <svg width="100%" viewBox={`0 0 ${W} ${H+28}`} style={{display:"block",maxWidth:"100%"}}>
+      <svg width="100%" viewBox={`0 0 ${W} ${H+28+extraH}`} style={{display:"block",maxWidth:"100%"}}>
         {[0,0.25,0.5,0.75,1].map(f=>(
           <line key={f} x1={P} y1={toY(min+f*(max-min))} x2={W-P} y2={toY(min+f*(max-min))} stroke={C.border} strokeWidth="1"/>
         ))}
         {[0,0.5,1].map(f=>(
-          <text key={f} x={P-3} y={toY(min+f*(max-min))+4} fontSize="8" fill={C.textMuted} textAnchor="end">{Math.round(min+f*(max-min))}</text>
+          <text key={f} x={P-3} y={toY(min+f*(max-min))+4} fontSize="8" fill={C.textMuted} textAnchor="end">{fmtTick(min+f*(max-min))}</text>
         ))}
         {/* 規格線統一用黃色 */}
         {refLines.map(r=>(
           <g key={r.label}>
             <line x1={P} y1={toY(r.v)} x2={W-P} y2={toY(r.v)} stroke={C.amber} strokeWidth="1.5" strokeDasharray="5,3"/>
             <text x={W-P+2} y={toY(r.v)-2} fontSize="8" fill={C.amber}>{r.label}</text>
-            <text x={P+2} y={toY(r.v)+9} fontSize="8" fill={C.amber} opacity="0.8">{r.v}</text>
+            <text x={W-P+2} y={toY(r.v)+8} fontSize="7.5" fill={C.amber} opacity="0.85">{r.v}</text>
           </g>
         ))}
         {datasets.map((ds,di)=>{
@@ -2781,21 +2821,25 @@ const LineChart=React.memo(({datasets,min=0,max=200,refLines=[],height=120,statu
           return(
             <g key={di}>
               <polyline points={pts} fill="none" stroke={lineColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
-              {ds.data.map((p,i)=>{
+              {(()=>{const lp=labelPos(ds.data);return ds.data.map((p,i)=>{
                 const xi=allDates.indexOf(p.date);
                 const dotColor=getDotColor(statusKey,p.v);
+                const L=lp[i];
                 return(
                   <g key={i}>
                     <circle cx={toX(xi)} cy={toY(p.v)} r="4" fill={dotColor} stroke={C.bg} strokeWidth="2"/>
-                    <text x={toX(xi)} y={toY(p.v)-8} fontSize="10" fill={dotColor} textAnchor="middle" fontWeight="bold">{p.v}</text>
+                    {L.show&&<text x={L.tx} y={L.above?toY(p.v)-8:toY(p.v)+15} fontSize="10" fill={dotColor} textAnchor={L.anchor} fontWeight="bold">{p.v}</text>}
                   </g>
                 );
-              })}
+              });})()}
             </g>
           );
         })}
-        {allDates.map((d,i)=>(
-          <text key={i} x={toX(i)} y={H+14} fontSize="9" fill={C.textMuted} textAnchor="middle">{fmtDate(d)}</text>
+        {allDates.map((d,i)=>dateRow[i]===undefined?null:(
+          <g key={i}>
+            {twoRows&&dateRow[i]===1&&<line x1={toX(i)} y1={H+4} x2={toX(i)} y2={H+16} stroke={C.border} strokeWidth="0.6"/>}
+            <text x={toX(i)} y={H+14+(dateRow[i]?11:0)} fontSize="9" fill={C.textMuted} textAnchor="middle">{fmtDate(d)}</text>
+          </g>
         ))}
       </svg>
     );
