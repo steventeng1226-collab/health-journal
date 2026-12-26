@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 
-const VERSION = "v5.00"; // v5.00: 圖卡分類對齊 00–13（＋其他）、「檢驗日期」預設最近一次檢驗、多張上傳自動辨識分類與日期（檔名→Gemini 讀標題）
+const VERSION = "v5.01"; // v5.01: 影像批次上傳——Gemini 只讀報告文字（類型/日期/醫院/結論，民國年換算），畫面併入同日報告、心電圖標註機器判讀；新增「心電圖」類型；影像照片上限 10 張
 const GAS_URL = "https://script.google.com/macros/s/AKfycbzEQmF8JD_QI_Wq4fOpcwkCXKjrKG8ke63wqR8Mfx0IvUeSLxseJUwSncmJhuJpf4cyqw/exec";
 // ★ v4.75 Gemini API 直接呼叫（AI Studio金鑰：AQ.或AIza開頭皆可，一律用x-goog-api-key header）
 const GEMINI_MODEL_DEFAULT = "gemini-3.5-flash";
@@ -589,7 +589,7 @@ const ALL_TRACK_ITEMS = [
 const IMAGING_TYPES = [
   "腹部超音波","心臟超音波","頸動脈超音波","甲狀腺超音波",
   "腦部MRI","心臟MRI","腹部MRI","脊椎MRI",
-  "頭部CT","腹部CT","腹部CTA血管造影","心臟CT","肺部CT",
+  "頭部CT","腹部CT","腹部CTA血管造影","心臟CT","肺部CT","心電圖",
   "腦電圖EEG","神經傳導檢查","眼科綜合","眼底攝影","視野檢查",
   "大腸鏡","胃鏡","X光","骨密度","住院摘要","其他"
 ];
@@ -4830,6 +4830,258 @@ const MealTab=({hj})=>{ const{bpHistory,latestLab,setTab,showToast}=hj;
   };
 
 // ═══ RecordTab（v4.74 搬出至模組層：穩定元件identity，根治重建/閃爍/焦點問題）═══
+// ★ v5.01 批次上傳影像報告：Gemini 逐張只讀「印出的文字」（不判讀影像）→ 類型／日期／醫院／結論 → 同類型同日併成一筆 → 預覽可改 → 上傳
+const IMG_KIND_LABEL = { report: "報告", image: "畫面", ecg: "心電圖" };
+const ECG_NOTE = "（機器判讀，非醫師報告）";
+const IMAGE_ONLY_NOTE = "影像畫面，待醫師報告";
+// 日期正規化：支援 2026/10/28、115.10.28（民國）、2026年10月28日
+const normExamDate = (raw) => {
+  const s = String(raw || "").trim();
+  const m = s.match(/(\d{2,4})\s*[\/.\-年]\s*(\d{1,2})\s*[\/.\-月]\s*(\d{1,2})/);
+  if (!m) return "";
+  let y = parseInt(m[1], 10);
+  if (y < 1911) y += 1911;                       // 民國年
+  const d = `${y}-${String(m[2]).padStart(2, "0")}-${String(m[3]).padStart(2, "0")}`;
+  return isRealDate(d) ? d : "";
+};
+const guessCountry = (h) => /越南|Vietnam|Việt|Bệnh viện|Vinmec|Hải Phòng|Hà Nội/i.test(h || "") ? "越南" : "台灣";
+
+const aiReadImaging = async (file) => {
+  const small = await compressImage(file, 1600);
+  const b64 = await fileToBase64(small);
+  const prompt = `這張照片是醫療檢查的報告或影像。只讀照片上「印出的文字」，不要判讀影像本身的內容。回傳 JSON：
+{"kind":"report|image|ecg","type":"","date":"","hospital":"","finding":"","recommendation":""}
+kind：有文字報告（結論／印象／診斷）＝report；只有影像畫面、只有角落小字（超音波、CT、MRI、X光截圖）＝image；心電圖紙本＝ecg。
+type 只能從這些選：${IMAGING_TYPES.join("、")}。依報告標題或畫面上的部位文字判斷（例：ABD／Liver→腹部超音波、THYROID→甲狀腺超音波、Carotid→頸動脈超音波、Echo／LV／EF→心臟超音波、Chest CT→肺部CT、Coronary／Calcium score→心臟CT、ECG／EKG→心電圖），看不出來填「其他」。
+date：取檢查日期，格式 YYYY-MM-DD；民國年要換成西元（115.10.28→2026-10-28）；看不到就給空字串，不可猜，不可用今天。
+hospital：照片上的醫院名稱，沒有就空字串。
+finding：report 照抄報告的結論／印象文字，可精簡但不可改變意思、不可自行補充；ecg 填機器印出的判讀文字與心跳數；image 一律空字串。
+recommendation：報告上的建議文字，沒有就空字串。
+只回 JSON，不要其他文字。`;
+  const t = await callAI([{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } }, { type: "text", text: prompt }] }], 600);
+  const m = t.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error("AI 回覆格式錯誤");
+  const j = JSON.parse(m[0]);
+  const kind = ["report", "image", "ecg"].includes(j.kind) ? j.kind : "image";
+  return {
+    kind,
+    type: IMAGING_TYPES.includes(j.type) ? j.type : (kind === "ecg" ? "心電圖" : "其他"),
+    date: normExamDate(j.date),
+    hospital: String(j.hospital || "").trim().slice(0, 40),
+    finding: kind === "image" ? "" : String(j.finding || "").trim().slice(0, 600),
+    recommendation: String(j.recommendation || "").trim().slice(0, 300),
+  };
+};
+
+// 分組：報告／心電圖依「類型｜日期」；畫面併入同類型同日；類型不明但同日只有一筆就併入；否則自成一筆
+const groupImagingItems = (items, defaultHospital) => {
+  const groups = [];
+  const key = (t, d) => `${t}|${d}`;
+  const mk = (it) => ({ gid: "G" + it.id, type: it.type, date: it.date, hospital: it.hospital || "", country: "",
+    finding: "", recommendation: "", photoIds: [], hasReport: false, hasEcg: false });
+  const docs = items.filter(x => x.kind === "report" || x.kind === "ecg");
+  const imgs = items.filter(x => x.kind !== "report" && x.kind !== "ecg");
+  docs.forEach(it => {
+    let g = groups.find(x => key(x.type, x.date) === key(it.type, it.date));
+    if (!g) { g = mk(it); groups.push(g); }
+    g.photoIds.push(it.id);
+    if (!g.hospital && it.hospital) g.hospital = it.hospital;
+    if (it.kind === "ecg") g.hasEcg = true; else g.hasReport = true;
+    if (it.finding && !g.finding.includes(it.finding)) g.finding = g.finding ? g.finding + "\n" + it.finding : it.finding;
+    if (it.recommendation && !g.recommendation.includes(it.recommendation)) g.recommendation = g.recommendation ? g.recommendation + "\n" + it.recommendation : it.recommendation;
+  });
+  imgs.forEach(it => {
+    let g = groups.find(x => it.type !== "其他" && x.type === it.type && it.date && x.date === it.date);
+    if (!g && it.date) { const sameDay = groups.filter(x => x.date === it.date); if (it.type === "其他" && sameDay.length === 1) g = sameDay[0]; }
+    if (!g && !it.date && it.type !== "其他") { const sameType = groups.filter(x => x.type === it.type); if (sameType.length === 1) g = sameType[0]; }
+    if (!g) g = groups.find(x => !x.hasReport && !x.hasEcg && x.type === it.type && x.date === it.date);
+    if (!g) { g = mk(it); groups.push(g); }
+    g.photoIds.push(it.id);
+    if (!g.hospital && it.hospital) g.hospital = it.hospital;
+  });
+  groups.forEach(g => {
+    if (!g.hospital) g.hospital = defaultHospital || "";
+    g.country = guessCountry(g.hospital);
+    if (g.hasEcg && g.finding && !g.finding.includes(ECG_NOTE)) g.finding = ECG_NOTE + g.finding;
+    if (!g.finding && !g.hasReport && !g.hasEcg) g.finding = IMAGE_ONLY_NOTE;
+  });
+  return groups;
+};
+
+const ImagingBatchSection = ({ hj }) => {
+  const { imagingHistory, hospitalList, showToast, loadData, autoUpdateReminder, saveHospital } = hj;
+  const [open, setOpen] = React.useState(false);
+  const [items, setItems] = React.useState({});      // id → {id,file,preview,kind,type,date,hospital,finding,recommendation,status}
+  const [order, setOrder] = React.useState([]);
+  const [groups, setGroups] = React.useState([]);
+  const [busy, setBusy] = React.useState("");
+  const fileRef = React.useRef(null);
+  const defHosp = (hospitalList && hospitalList[0]) || "";
+
+  const reset = () => {
+    Object.values(items).forEach(x => { try { x.preview && URL.revokeObjectURL(x.preview); } catch (e) { } });
+    setItems({}); setOrder([]); setGroups([]); setBusy("");
+  };
+  const onPick = async (fileList) => {
+    const fs = Array.from(fileList || []);
+    if (!fs.length) return;
+    reset();
+    const base = fs.map((f, i) => {
+      let preview = ""; try { preview = URL.createObjectURL(f); } catch (e) { }
+      return { id: "I" + Date.now() + "_" + i, file: f, preview, kind: "image", type: "其他", date: "", hospital: "", finding: "", recommendation: "", status: "" };
+    });
+    const map = {}; base.forEach(x => { map[x.id] = x; });
+    setItems(map); setOrder(base.map(x => x.id));
+    const hasKey = !!(localStorage.getItem("hj_apikey") || "").trim();
+    const done = {};
+    if (!hasKey) {
+      showToast("⚠️ 未設 Gemini 金鑰：請手動填寫類型、日期與結論");
+    } else {
+      for (let i = 0; i < base.length; i++) {
+        setBusy(`🔍 AI 讀取文字中 ${i + 1}/${base.length}…`);
+        try {
+          const r = await aiReadImaging(base[i].file);
+          done[base[i].id] = { ...base[i], ...r };
+        } catch (e) {
+          done[base[i].id] = { ...base[i], status: "AI 辨識失敗：" + String(e.message || e).slice(0, 30) };
+        }
+        setItems(prev => ({ ...prev, [base[i].id]: done[base[i].id] }));
+      }
+    }
+    const final = base.map(x => done[x.id] || x);
+    setGroups(groupImagingItems(final, defHosp));
+    setBusy("");
+  };
+  const patchGroup = (gid, p) => setGroups(prev => prev.map(g => g.gid === gid ? { ...g, ...p } : g));
+  const movePhoto = (pid, fromGid, to) => setGroups(prev => {
+    let gs = prev.map(g => g.gid === fromGid ? { ...g, photoIds: g.photoIds.filter(x => x !== pid) } : g);
+    if (to === "new") {
+      const from = prev.find(g => g.gid === fromGid) || {};
+      const it = items[pid] || {};
+      gs.push({ gid: "G" + pid + "_" + Date.now(), type: it.type || from.type || "其他", date: it.date || from.date || "", hospital: from.hospital || defHosp,
+        country: from.country || "台灣", finding: it.kind === "image" ? IMAGE_ONLY_NOTE : (it.finding || ""), recommendation: "", photoIds: [pid] });
+    } else gs = gs.map(g => g.gid === to ? { ...g, photoIds: [...g.photoIds, pid] } : g);
+    return gs.filter(g => g.photoIds.length > 0);
+  });
+  const removePhoto = (pid, gid) => setGroups(prev => prev.map(g => g.gid === gid ? { ...g, photoIds: g.photoIds.filter(x => x !== pid) } : g).filter(g => g.photoIds.length > 0));
+  const isDup = (g) => (imagingHistory || []).some(r => r && normalizeDate(String(r.date || "")) === g.date && r.type === g.type);
+
+  const saveAll = async () => {
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (!isRealDate(g.date)) { alert(`第 ${i + 1} 筆請填檢查日期`); return; }
+      if (!g.hospital.trim()) { alert(`第 ${i + 1} 筆請填醫院名稱`); return; }
+      if (!g.finding.trim()) { alert(`第 ${i + 1} 筆請填報告結論`); return; }
+      if (g.photoIds.length > 10) { alert(`第 ${i + 1} 筆照片超過 10 張，請移一些到別筆`); return; }
+    }
+    const dups = groups.filter(isDup).length;
+    if (dups && !window.confirm(`有 ${dups} 筆與既有紀錄同日期、同類型，仍要新增嗎？`)) return;
+    let ok = 0; const fails = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      try {
+        const urls = [];
+        for (let k = 0; k < g.photoIds.length; k++) {
+          setBusy(`上傳第 ${i + 1}/${groups.length} 筆・照片 ${k + 1}/${g.photoIds.length}…`);
+          urls.push(await uploadToCloudinary(items[g.photoIds[k]].file, 2000, "health-journal/imaging"));
+        }
+        setBusy(`儲存第 ${i + 1}/${groups.length} 筆…`);
+        const r = await api.post("append", "imaging", { date: g.date, type: g.type, hospital: g.hospital.trim(), country: g.country || "台灣",
+          finding: g.finding.trim(), recommendation: g.recommendation.trim(), nextDate: "", driveUrl: urls.join(","), note: "批次上傳（AI 讀取報告文字）" });
+        if (!r?.success) throw new Error(r?.error || "寫入失敗");
+        ok++;
+        saveHospital && saveHospital(g.hospital.trim());
+        if (autoUpdateReminder) { try { await autoUpdateReminder(g.type, g.date); } catch (e) { } }
+      } catch (e) { fails.push(`第 ${i + 1} 筆（${g.type}）：${e.message}`); }
+    }
+    setBusy("");
+    if (fails.length) showToast(`⚠️ 完成 ${ok} 筆，${fails.length} 筆失敗：${fails[0]}`);
+    else showToast(`✅ 已新增 ${ok} 筆影像紀錄`);
+    if (ok) { reset(); setOpen(false); loadData(); }
+    else setGroups(gs => gs);
+  };
+
+  const analyzing = busy.startsWith("🔍");
+  const ord = (pid) => order.indexOf(pid) + 1;
+  if (!open) return (
+    <div className="card" style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+      <div>
+        <div style={{fontSize:13,fontWeight:700,color:C.text}}>📚 批次上傳影像報告</div>
+        <div style={{fontSize:10,color:C.textMuted}}>超音波、CT、心電圖一次多張，AI 讀報告文字自動分筆</div>
+      </div>
+      <button className="btn-sm active" onClick={() => setOpen(true)}>開始</button>
+    </div>
+  );
+  return (
+    <div className="card">
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+        <div className="card-title" style={ST.S33}>📚 批次上傳影像報告</div>
+        <button className="btn-sm" disabled={!!busy} onClick={() => { reset(); setOpen(false); }}>關閉</button>
+      </div>
+      <div style={{fontSize:11,color:C.amber,padding:"6px 10px",background:"rgba(255,179,71,0.08)",borderRadius:8,marginBottom:8,lineHeight:1.6}}>
+        ⚠️ AI 只讀照片上<b>印出的文字</b>（類型、日期、醫院、結論），<b>不判讀影像內容</b>。只有影像畫面的照片會併到同日同類型的報告；心電圖的機器判讀會標註「非醫師報告」。
+      </div>
+      <input ref={fileRef} type="file" accept="image/*" multiple style={{display:"none"}}
+        onChange={e => { const fl = e.target.files; onPick(fl); e.target.value = ""; }} />
+      <button className="btn-secondary" style={{width:"100%",marginBottom:8}} disabled={!!busy} onClick={() => fileRef.current && fileRef.current.click()}>
+        📷 {order.length ? `已選 ${order.length} 張（點此重選）` : "選擇照片（可多選：報告頁、影像畫面、心電圖）"}
+      </button>
+      {busy && <div style={{fontSize:12,color:C.green,marginBottom:8}}>{busy}</div>}
+      {analyzing && order.map(id => items[id]).filter(Boolean).map(it => (
+        <div key={it.id} style={{fontSize:10,color:C.textMuted}}>{ord(it.id)}. {it.file && it.file.name} {it.kind !== "image" || it.type !== "其他" ? `→ ${IMG_KIND_LABEL[it.kind]}・${it.type}・${it.date || "日期未知"}` : ""}{it.status ? "　" + it.status : ""}</div>
+      ))}
+      {!analyzing && groups.map((g, gi) => (
+        <div key={g.gid} style={{border:`1px solid ${C.border}`,borderRadius:10,padding:10,marginBottom:10}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
+            <div style={{fontSize:13,fontWeight:700,color:C.text}}>第 {gi + 1} 筆 <span style={{fontSize:10,color:C.textMuted,fontWeight:400}}>{g.photoIds.length} 張照片</span></div>
+            {isDup(g) && <span style={{fontSize:10,color:C.amber}}>⚠️ 已有同日同類型紀錄</span>}
+          </div>
+          <div className="grid-2" style={{marginBottom:6}}>
+            <select className="input-field" value={g.type} onChange={e => patchGroup(g.gid, { type: e.target.value })}>
+              {IMAGING_TYPES.map(t => <option key={t}>{t}</option>)}
+            </select>
+            <input className="input-field" type="date" value={g.date || ""} onChange={e => patchGroup(g.gid, { date: e.target.value })} />
+          </div>
+          <div className="grid-2" style={{marginBottom:6}}>
+            <input className="input-field" placeholder="醫院名稱（必填）" value={g.hospital} onChange={e => patchGroup(g.gid, { hospital: e.target.value })} />
+            <select className="input-field" value={g.country || "台灣"} onChange={e => patchGroup(g.gid, { country: e.target.value })}>
+              <option>台灣</option><option>越南</option>
+            </select>
+          </div>
+          <textarea className="input-field" rows={3} style={{resize:"none",marginBottom:6}} placeholder="報告結論（必填）"
+            value={g.finding} onChange={e => patchGroup(g.gid, { finding: e.target.value })} />
+          <textarea className="input-field" rows={2} style={{resize:"none",marginBottom:6}} placeholder="醫師建議（選填）"
+            value={g.recommendation} onChange={e => patchGroup(g.gid, { recommendation: e.target.value })} />
+          <div style={{display:"flex",flexWrap:"wrap",gap:8}}>
+            {g.photoIds.map(pid => {
+              const it = items[pid] || {};
+              return (
+                <div key={pid} style={{width:92}}>
+                  {it.preview ? <img src={it.preview} alt="" style={{width:92,height:92,objectFit:"cover",borderRadius:6,display:"block"}} />
+                    : <div style={{width:92,height:92,borderRadius:6,background:C.bg}} />}
+                  <div style={{fontSize:9,color:C.textMuted,marginTop:2}}>#{ord(pid)} {IMG_KIND_LABEL[it.kind] || "畫面"}{it.status ? "・辨識失敗" : ""}</div>
+                  <select className="input-field" value="" style={{fontSize:10,padding:"2px 4px",marginTop:2}}
+                    onChange={e => { if (e.target.value === "del") removePhoto(pid, g.gid); else if (e.target.value) movePhoto(pid, g.gid, e.target.value); }}>
+                    <option value="">移動／移除…</option>
+                    {groups.filter(x => x.gid !== g.gid).map(x => <option key={x.gid} value={x.gid}>移到第 {groups.indexOf(x) + 1} 筆</option>)}
+                    <option value="new">另成一筆</option>
+                    <option value="del">不上傳這張</option>
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+      {!analyzing && groups.length > 0 && (
+        <button className="btn-primary" disabled={!!busy} onClick={saveAll}>
+          {busy || `💾 儲存 ${groups.length} 筆影像紀錄（${groups.reduce((a, g) => a + g.photoIds.length, 0)} 張照片）`}
+        </button>
+      )}
+    </div>
+  );
+};
+
 const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucoseHistory,setWeightHistory,latestLab,deleteBP,editBPRecord,editSleepRecord,emptySleepForm,glucoseForm,hospitalList,imagingForm,imagingPhotoRef,imagingPhotos,recordTab,saveBP,saveGlucose,saveImaging,saveWeight,setBpForm,setEditBPRecord,setEditSleepRecord,setGlucoseForm,setImagingForm,setImagingPhotos,setRecordTab,setShowSleepPaste,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setWeightForm,showSleepPaste,showToast,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,updateBP,weightForm,weightHistory}=hj;
     // ★ v4.96 記錄頁分層：上排每日常用（大）、下排偶爾用（小）、歷史移右上角
     const SUB_TOP=[{key:"bp",icon:"💓",label:"血壓"},{key:"glucose",icon:"🩸",label:"血糖"},{key:"weight",icon:"⚖️",label:"體重"},{key:"sleep",icon:"😴",label:"睡眠"}];
@@ -4979,9 +5231,10 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
           <MealTab hj={hj}/>
         )}
 
+        {recordTab==="imaging"&&<ImagingBatchSection hj={hj}/>}
         {recordTab==="imaging"&&(
           <div className="card">
-            <div className="card-title">記錄影像檢查</div>
+            <div className="card-title">記錄影像檢查（單筆）</div>
             <div className="field-row">
               <div className="field-label">檢查類型</div>
               <select className="input-field" value={imagingForm.type} onChange={e=>setImagingForm(f=>({...f,type:e.target.value}))}>
@@ -5028,7 +5281,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
             </div>
             {/* 代表性照片 */}
             <div className="field-row">
-              <div className="field-label">代表性照片（選填，最多3張）</div>
+              <div className="field-label">照片（選填，最多10張）</div>
               <div style={{fontSize:12,color:C.amber,marginBottom:8,padding:"6px 10px",background:"rgba(255,179,71,0.08)",borderRadius:8}}>
                 ⚠️ 照片僅供留存參考，AI不會分析影像內容
               </div>
@@ -5042,7 +5295,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
                   ))}
                 </div>
               )}
-              {imagingPhotos.length<3&&(
+              {imagingPhotos.length<10&&(
                 <div style={{border:`2px dashed ${C.border}`,borderRadius:10,padding:"16px",textAlign:"center",cursor:"pointer"}}
                   onClick={()=>imagingPhotoRef.current?.click()}
                   tabIndex={0}
@@ -5053,7 +5306,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
                     const imgItems=items.filter(it=>it.type.startsWith("image/"));
                     if(imgItems.length===0)return;
                     e.preventDefault();
-                    const files=imgItems.map(it=>it.getAsFile()).filter(Boolean).slice(0,3-imagingPhotos.length);
+                    const files=imgItems.map(it=>it.getAsFile()).filter(Boolean).slice(0,10-imagingPhotos.length);
                     showToast(`⏳ 貼上上傳中（0/${files.length}）...`);
                     const urls=[];
                     for(let i=0;i<files.length;i++){
@@ -5063,7 +5316,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
                         showToast(`⏳ 上傳中（${i+1}/${files.length}）...`);
                       }catch(err){showToast("❌ 上傳失敗："+err.message);return;}
                     }
-                    setImagingPhotos(prev=>[...prev,...urls].slice(0,3));
+                    setImagingPhotos(prev=>[...prev,...urls].slice(0,10));
                     showToast(`✅ 貼上 ${urls.length} 張照片成功`);
                   }}>
                   <div style={{fontSize:24,marginBottom:4}}>📷</div>
@@ -5075,7 +5328,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
                 onChange={async e=>{
                   const cloudName = localStorage.getItem("cloudinary_name");
                   if(!cloudName){showToast("⚠️ 請先在設定頁填入 Cloudinary 設定");e.target.value="";return;}
-                  const files = Array.from(e.target.files).slice(0, 3-imagingPhotos.length);
+                  const files = Array.from(e.target.files).slice(0, 10-imagingPhotos.length);
                   showToast(`⏳ 上傳中（0/${files.length}）...`);
                   const urls = [];
                   for(let i=0; i<files.length; i++){
@@ -5088,7 +5341,7 @@ const RecordTab=({hj})=>{ const{apiKey,bpForm,bpHistory,glucoseHistory,setGlucos
                       e.target.value=""; return;
                     }
                   }
-                  setImagingPhotos(prev=>[...prev,...urls].slice(0,3));
+                  setImagingPhotos(prev=>[...prev,...urls].slice(0,10));
                   showToast(`✅ ${urls.length} 張照片已上傳`);
                   e.target.value="";
                 }}/>
@@ -9187,7 +9440,7 @@ ${exSummary}
   ];
 
   // ★ v4.74 元件context：集中傳遞父層state/函數給模組層元件
-  const hj={addHospitalFollowups,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setGlucoseHistory,setHealthCards,setHospitalList,healthCards,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,setWeightHistory,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
+  const hj={addHospitalFollowups,autoUpdateReminder,saveHospital,aiLoading,aiReport,aiReportDate,analyzeTrend,apiKey,bpForm,bpHistory,customArticles,dailyGreeting,deleteBP,detectHealthAlerts,editBPRecord,editReminder,editSleepRecord,emptySleepForm,exerciseLog,generateAIReport,generateDailyGreeting,generateOverallReport,glucoseForm,glucoseHistory,greetingLoading,handlePhotoChange,hospitalList,imagingForm,imagingHistory,imagingPhotoRef,imagingPhotos,isOnline,kbTab,labForm,labHistory,labInputText,labParsed,labPhotos,labStep,lastSync,latestLab,lightboxUrl,loadData,loading,overallDate,overallLoading,overallReport,overdueReminders,parseLabText,photoInputRef,recordTab,reminderSyncDone,reminders,saveBP,saveGlucose,saveImaging,saveLabReport,saveWeight,selectedArticle,selectedKnowledge,selectedMedicine,setAiReport,setAiReportDate,setApiKey,setBpForm,setCustomArticles,setDailyGreeting,setEditBPRecord,setEditImaging,setEditReminder,setEditSleepRecord,setExerciseLog,setGlucoseForm,setGlucoseHistory,setHealthCards,setHospitalList,healthCards,setImagingForm,setImagingPhotos,setKbTab,setLabForm,setLabInputText,setLabParsed,setLabPhotos,setLabStep,setLightboxUrl,setOverallDate,setOverallReport,setRecordTab,setReminders,setSelectedArticle,setSelectedKnowledge,setSelectedMedicine,setShowAddArticle,setShowOverdue,setShowPhotoWarning,setShowSleepPaste,setShowTrackPicker,setSleepAnalysis,setSleepAnalyzing,setSleepForm,setSleepLog,setSleepPasteText,setSleepShotBusy,setTab,setTrackItems,setTrendAiKey,setTrendAiLoading,setTrendAiResult,setTrendItem,setWeightForm,setWeightHistory,showAddArticle,showOverdue,showSleepPaste,showToast,showTrackPicker,sleepAnalysis,sleepAnalyzing,sleepForm,sleepLog,sleepPasteText,sleepShotBusy,sleepShotRef,syncStatus,toggleTrack,trackItems,trendAiKey,trendAiLoading,trendAiResult,trendItem,updateBP,updateReminderDate,weightForm,weightHistory};
   return(
     <>
       <style>{styles}</style>
@@ -9262,7 +9515,7 @@ ${exSummary}
               </div>
             </div>
             {/* ★ v4.72 照片：直接上傳（縮圖+刪除），沿用Cloudinary標準（1200px JPEG 75%）*/}
-            <div style={ST.S11}>照片（最多3張）</div>
+            <div style={ST.S11}>照片（最多10張）</div>
             {(()=>{
               const urls=(editImaging.driveUrl||"").split(",").map(s=>s.trim()).filter(Boolean);
               return(
@@ -9280,7 +9533,7 @@ ${exSummary}
                       ))}
                     </div>
                   )}
-                  {urls.length<3&&(
+                  {urls.length<10&&(
                     <div style={{border:`2px dashed ${C.border}`,borderRadius:10,padding:"12px",textAlign:"center",cursor:"pointer"}}
                       onClick={()=>editImagingPhotoRef.current?.click()}>
                       <div style={{fontSize:20,marginBottom:2}}>📷</div>
@@ -9291,7 +9544,7 @@ ${exSummary}
                     onChange={async e=>{
                       const cloudName=localStorage.getItem("cloudinary_name");
                       if(!cloudName){showToast("⚠️ 請先在設定頁填入 Cloudinary 設定");e.target.value="";return;}
-                      const files=Array.from(e.target.files).slice(0,3-urls.length);
+                      const files=Array.from(e.target.files).slice(0,10-urls.length);
                       showToast(`⏳ 上傳中（0/${files.length}）...`);
                       const newUrls=[];
                       for(let i=0;i<files.length;i++){
@@ -9301,7 +9554,7 @@ ${exSummary}
                           showToast(`⏳ 上傳中（${i+1}/${files.length}）...`);
                         }catch(err){showToast("❌ 上傳失敗："+err.message);e.target.value="";return;}
                       }
-                      setEditImaging(v=>({...v,driveUrl:[...urls,...newUrls].slice(0,3).join(",")}));
+                      setEditImaging(v=>({...v,driveUrl:[...urls,...newUrls].slice(0,10).join(",")}));
                       showToast(`✅ ${newUrls.length} 張照片已上傳`);
                       e.target.value="";
                     }}/>
